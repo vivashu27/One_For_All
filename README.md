@@ -234,7 +234,7 @@ From Claude Code, register this directory as a local marketplace and install the
 plugin:
 
 ```
-/plugin marketplace add /home/pentest/Desktop/Bug_Bounty_Knowledge_Memory_builder
+/plugin marketplace add https://github.com/vivashu27/One_For_All
 /plugin install One_For_All@bug-bounty-knowledge-marketplace
 ```
 
