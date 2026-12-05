@@ -311,19 +311,13 @@ class Handler(BaseHTTPRequestHandler):
             slug = (d.get("slug") or "").strip().lower()
             if not SLUG_RE.match(slug):
                 return self._json({"error": "slug must be lowercase kebab-case [a-z0-9-]"}, 400)
-            try:
-                p = node_path(kb, slug)
-            except ValueError:
-                return self._json({"error": "invalid slug"}, 400)
-            if os.path.exists(p):
-                return self._json({"error": "node already exists"}, 409)
             tags = d.get("tags") or []
             if isinstance(tags, str):
                 tags = [t.strip() for t in tags.split(",") if t.strip()]
             phase = d.get("phase") or None
             if not (phase is None or isinstance(phase, list)) or not isinstance(tags, list):
                 return self._json({"error": "tags and phase must be lists"}, 400)
-            try:   # ValueError (bad type/phase) → 400 in do_POST
+            try:   # ValueError (bad slug/type/phase) → 400 in do_POST
                 kblib.create_node(kb, slug, d.get("title") or slug, d.get("type") or "technique", tags,
                                   d.get("summary") or "", phase, d.get("rule") or "")
             except FileExistsError:

@@ -151,8 +151,9 @@ try:
        and m["tags"] == ["cors", "api"] and m["rule"] == "Test credentialed CORS on every API.")
     ck("cli add rebuilds INDEX", "[[cli-lesson]]" in open(os.path.join(DEF, "INDEX.md")).read())
     r = cli("add", "cli-lesson", "--title", "x")
-    ck("cli add on an existing node fails cleanly", r.returncode == 1 and "already exists" in r.stderr
+    ck("cli add on an existing node fails cleanly", r.returncode == 1 and "already exists: cli-lesson" in r.stderr
        and "Traceback" not in r.stderr)
+    ck("cli reinforce names the missing node", "not found: ghost-a" in cli("reinforce", "ghost-a").stderr)
     r = cli("add", "cli-x", "--phase", "lunch")
     ck("cli add rejects a bad phase cleanly", r.returncode == 1 and "Traceback" not in r.stderr
        and not os.path.exists(kb.node_path(DEF, "cli-x")))

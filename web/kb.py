@@ -710,7 +710,7 @@ def _write_cmd(fn):
             msg = fn(a, p)
         except (FileExistsError, FileNotFoundError) as e:
             what = "already exists" if isinstance(e, FileExistsError) else "not found"
-            print(f"error: node {what}: {os.path.basename(str(e.filename or e)).removesuffix('.md')}",
+            print(f"error: node {what}: {os.path.splitext(os.path.basename(str(e.filename2 or e.filename or e)))[0]}",
                   file=sys.stderr)
             return 1
         reindex(p, name)
