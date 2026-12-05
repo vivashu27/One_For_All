@@ -104,6 +104,41 @@ try:
     except ValueError:
         ck("create rejects a related entry that is not a slug", not os.path.exists(os.path.join(DEF, "nodes", "bad-rel.md")))
 
+    # ---- review fixes: hand-written lists, file safety, self-links
+    p = kb.create_node(DEF, "hand-made", "H", "tool")
+    kb.set_meta(p, {"related": "plain-tool"})          # bare scalar, as a hand edit leaves it
+    kb.link_nodes(DEF, "hand-made", "seeded")
+    ck("link keeps a bare related: value as one slug", meta("hand-made")[0]["related"] == ["plain-tool", "seeded"])
+    kb.set_meta(p, {"related": "plain-tool"})
+    ck("the graph view reads a bare related: value as one edge",
+       [kb.graph_node(n)["related"] for n in kb.load_nodes(DEF) if n["slug"] == "hand-made"] == [["plain-tool"]])
+    ck("a new node is owner-only, like every other node write",
+       os.stat(kb.create_node(DEF, "perm-check", "P", "tool")).st_mode & 0o777 == 0o600)
+    real_link = os.link
+    def boom(*a):
+        raise OSError("disk full")
+    os.link = boom
+    try:
+        kb.create_node(DEF, "half-written", "H", "tool")
+    except OSError:
+        pass
+    finally:
+        os.link = real_link
+    nd = os.path.join(DEF, "nodes")
+    ck("a failed create leaves no node and no temp file",
+       not os.path.exists(os.path.join(nd, "half-written.md")) and not [f for f in os.listdir(nd) if f.startswith(".tmp-")])
+    ck("a failed create can be retried", os.path.exists(kb.create_node(DEF, "half-written", "H", "tool")))
+    try:
+        kb.create_node(DEF, "selfy", "S", "tool", related=["selfy"])
+        ck("create rejects a node related to itself", False)
+    except ValueError:
+        ck("create rejects a node related to itself", not os.path.exists(os.path.join(nd, "selfy.md")))
+    try:
+        kb.create_node(DEF, "num-phase", "N", "tool", phase=[1])
+        ck("create rejects a non-text phase with ValueError", False)
+    except ValueError:
+        ck("create rejects a non-text phase with ValueError", not os.path.exists(os.path.join(nd, "num-phase.md")))
+
     # ---- CLI: the interface BUILD-mode agents call; one graph, INDEX rebuilt
     KBPY = os.path.join(ROOT, "web", "kb.py")
     env = {**os.environ, "HOME": HOME}
@@ -121,6 +156,9 @@ try:
     r = cli("add", "cli-x", "--phase", "lunch")
     ck("cli add rejects a bad phase cleanly", r.returncode == 1 and "Traceback" not in r.stderr
        and not os.path.exists(kb.node_path(DEF, "cli-x")))
+    r = cli("add", "cli-self", "--related", "cli-self")
+    ck("cli add --related <own slug> fails before writing", r.returncode == 1
+       and not os.path.exists(kb.node_path(DEF, "cli-self")))
     r = cli("add", "cli-pinned", "--type", "workflow", "--pin", "--related", "typo-slug")
     ck("cli add --pin pins the node", meta("cli-pinned")[0]["pin"] is True)
     ck("cli add names a related slug that does not exist", "typo-slug" in r.stdout)

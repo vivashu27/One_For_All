@@ -74,6 +74,7 @@ try:
     ck("UI create of an existing node -> 409", post("/api/node?graph=scratch", {"slug": "ui-node"}) == 409)
     ck("UI create with a bad type -> 400", post("/api/node?graph=scratch", {"slug": "ui-bad", "type": "nope"}) == 400)
     ck("UI create with a bad phase -> 400", post("/api/node?graph=scratch", {"slug": "ui-bad", "phase": ["lunch"]}) == 400)
+    ck("UI create with a non-text phase -> 400", post("/api/node?graph=scratch", {"slug": "ui-num", "phase": [1]}) == 400)
     ck("UI create with a bad slug -> 400", post("/api/node?graph=scratch", {"slug": "Bad Slug"}) == 400)
 
     # DELETE safety rails

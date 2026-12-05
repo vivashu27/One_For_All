@@ -149,6 +149,11 @@ def _int(x):
         return 0
 
 
+def _as_list(v):
+    """A frontmatter list; a hand edit can leave a bare scalar ('related: burp') — one item, not letters."""
+    return [x for x in ([v] if isinstance(v, str) else (v or [])) if x]
+
+
 def _truthy(x):
     return str(x).strip().lower() == "true"
 
@@ -377,7 +382,7 @@ def graph_node(n):
         "vuln_class": m.get("vuln_class", []) or [],
         "confidence": m.get("confidence", "low"),
         "reinforced": _int(m.get("reinforced", 0)),
-        "related": [r for r in (m.get("related", []) or []) if r],
+        "related": _as_list(m.get("related")),
         "summary": n["summary"],
         "phase": node_phases(n),
         "rule": str(m.get("rule") or ""),
@@ -428,13 +433,13 @@ def create_node(kb, slug, title, ntype="technique", tags=(), summary="", phase=N
     p = node_path(kb, slug)
     if ntype not in TYPE_ORDER:
         raise ValueError(f"type must be one of {TYPE_ORDER}")
-    phase = [x.strip().lower() for x in (phase or ["all"]) if x.strip()] or ["all"]
+    phase = [str(x).strip().lower() for x in (phase or ["all"]) if str(x).strip()] or ["all"]
     if any(x not in PHASES + ["all"] for x in phase):
         raise ValueError(f"phase must be from {PHASES + ['all']}")
     if confidence not in CONF:
         raise ValueError(f"confidence must be one of {list(CONF)}")
-    if any(not SLUG_RE.match(str(r)) for r in related):
-        raise ValueError("related entries must be node slugs")
+    if any(not SLUG_RE.match(str(r)) for r in related) or slug in related:
+        raise ValueError("related entries must be other nodes' slugs")
     title, t = _one_line(title) or slug, datetime.date.today().isoformat()
     text = "\n".join([
         "---", f"id: {slug}", f"title: {title}", f"type: {ntype}", f"tags: {_fm_list(tags)}",
@@ -447,9 +452,13 @@ def create_node(kb, slug, title, ntype="technique", tags=(), summary="", phase=N
         "## Related", "".join(f"[[{r}]] · " for r in related).rstrip(" ·"),
     ])
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)   # atomic "only if new"
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text + "\n")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tmp-", suffix=".tmp")   # owner-only, like write_text
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        os.link(tmp, p)   # whole file appears at once; FileExistsError if the slug is taken
+    finally:
+        os.unlink(tmp)
     return p
 
 
@@ -479,7 +488,7 @@ def link_nodes(kb, a, b):
             raise FileNotFoundError(ps[s])
     changed = False
     for s, other in ((a, b), (b, a)):
-        rel = [r for r in (metas[s].get("related") or []) if r]
+        rel = _as_list(metas[s].get("related"))
         if other not in rel:
             set_meta(ps[s], {"related": _fm_list(rel + [other]), "updated": datetime.date.today().isoformat()})
             changed = True
