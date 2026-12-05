@@ -25,6 +25,14 @@ def req(method, path):
     r = urllib.request.Request(BASE + path, method=method)
     with urllib.request.urlopen(r, timeout=5) as resp:
         return resp.status, json.loads(resp.read())
+def post(path, body):
+    r = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
 
 ok = []
 ck = lambda n, c: ok.append((n, bool(c)))
@@ -52,6 +60,21 @@ try:
     try:
         req("GET", "/api/graph?graph=nope"); ck("unknown graph -> 400", False)
     except urllib.error.HTTPError as e: ck("unknown graph -> 400", e.code == 400)
+
+    # + New node goes through kb.create_node: the full schema, not a server-side copy
+    ck("UI creates a node", post("/api/node?graph=scratch", {"slug": "ui-node", "title": "UI", "type": "tool",
+                                               "tags": "a,b", "summary": "made in the UI"}) == 200)
+    m = req("GET", "/api/node/ui-node?graph=scratch")[1]["meta"]
+    ck("UI node has phase, pin and rule", m["phase"] == ["all"] and m["pin"] is False and m["rule"] == "")
+    ck("UI node keeps tags and summary", m["tags"] == ["a", "b"] and req("GET", "/api/graph?graph=scratch")[1]["nodes"] and
+       [n for n in req("GET", "/api/graph?graph=scratch")[1]["nodes"] if n["id"] == "ui-node"][0]["summary"] == "made in the UI")
+    ck("UI can set phase and rule", post("/api/node?graph=scratch", {"slug": "ui-ruled", "type": "lesson", "phase": ["recon"],
+                                                        "rule": "Do the thing."}) == 200
+       and req("GET", "/api/node/ui-ruled?graph=scratch")[1]["meta"]["phase"] == ["recon"])
+    ck("UI create of an existing node -> 409", post("/api/node?graph=scratch", {"slug": "ui-node"}) == 409)
+    ck("UI create with a bad type -> 400", post("/api/node?graph=scratch", {"slug": "ui-bad", "type": "nope"}) == 400)
+    ck("UI create with a bad phase -> 400", post("/api/node?graph=scratch", {"slug": "ui-bad", "phase": ["lunch"]}) == 400)
+    ck("UI create with a bad slug -> 400", post("/api/node?graph=scratch", {"slug": "Bad Slug"}) == 400)
 
     # DELETE safety rails
     try:

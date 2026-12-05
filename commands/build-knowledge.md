@@ -24,12 +24,14 @@ Do this:
    If `$ARGUMENTS` is set, prioritize that focus.
 3. Apply the safety rules (skill §3): sanitize out all client/target-specific data,
    credentials, hostnames, and secrets — store only generalizable knowledge.
-4. For each candidate: **search the graph first**, then either create a new node or
-   **reinforce/merge/supersede** the existing one. Never duplicate.
-   Set `phase:` on every new/updated node, and a one-line imperative `rule:` on lessons,
-   workflows and pinned nodes (skill §2).
-5. Link new/updated nodes (`related:` + `[[wikilinks]]`, reciprocal), rebuild
-   `INDEX.md` with `python3 "$KBPY" reindex` (plus `--graph <name>` if not default),
-   and append a dated entry to `JOURNAL.md`.
+4. For each candidate: **search the graph first**, then either create a new node with
+   `python3 "$KBPY" add` or **reinforce/merge/supersede** the existing one
+   (`python3 "$KBPY" reinforce <slug>` when it was confirmed again). Never duplicate, and
+   never hand-write frontmatter. Give every new node `--phase`, and a one-line imperative
+   `--rule` on lessons, workflows and pinned nodes (skill §2, §4).
+5. Link new/updated nodes with `python3 "$KBPY" link <a> <b>` (reciprocal) plus
+   `[[wikilinks]]` in prose; these commands rebuild `INDEX.md` (run `reindex` after hand
+   edits). Pass `--graph <name>` to each if not default. Then append a dated entry to
+   `JOURNAL.md` yourself (no command writes it).
 6. Report back a compact summary: nodes **created**, **reinforced**, **superseded**
    (with slugs). If nothing durable came up, say so instead of padding the graph.

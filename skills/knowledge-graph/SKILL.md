@@ -184,23 +184,32 @@ graph so knowledge compounds instead of duplicating.
    ```bash
    grep -rliE "<keyword1>|<keyword2>" "$KB/nodes/"
    ```
-   - **No match → create** `nodes/<new-slug>.md` with full frontmatter,
-     `source: assessment`, `reinforced: 0`, `confidence: low|medium`.
+   - **No match → create** it with `kb.py add`, which writes the full schema above
+     (`source: assessment`, `reinforced: 0`, dates, `pin`, `phase`, `rule`) and the
+     type's body sections. Never hand-write frontmatter.
+     ```bash
+     python3 "$KBPY" add <new-slug> --title "<Title>" --type <type> --tags a,b \
+       --phase recon,hunt --summary "<one or two sentences>" \
+       [--rule "<imperative line>"] [--vuln-class x] [--related slug-a,slug-b] [--confidence medium] [--pin]
+     ```
+     Then fill the scaffolded `##` sections with Edit.
    - **Match found → reinforce/merge** the existing node (do NOT create a dup):
      - Edit the body to fold in the new nuance (append to the right section, or add
        a short `## Refinements` note dated today).
-     - `reinforced` += 1 when this assessment independently confirms it; bump
-       `confidence` up the ladder when `reinforced` crosses the threshold.
-     - Set `updated:` to today.
+     - When this assessment independently confirms it, run
+       `python3 "$KBPY" reinforce <slug>`: it bumps `reinforced`, sets `updated:`
+       and climbs the confidence ladder. Don't edit those three keys by hand.
+     - A body edit without a reinforce: set `updated:` to today.
    - **Proposing a better procedure?** Keep the node, rewrite the `## Steps` to the
      improved version, and add a one-line `> Superseded prior approach (reason)` note
      so the evolution is visible. This is encouraged — agents may propose better
      knowledge, not only append.
-4. **Link the graph.** For every created/updated node, add relevant slugs to
-   `related:` and `[[wikilinks]]` in prose. Add the reciprocal link on the other
-   node too. Attach new techniques to their `vuln-class` hub node.
-5. **Rebuild `INDEX.md`** — run `python3 "$KBPY" reindex` (add `--graph <name>` for a
-   non-default graph). Do not hand-edit INDEX.md; it is generated (section 6).
+4. **Link the graph.** For every created/updated node, run
+   `python3 "$KBPY" link <slug> <other>` (writes `related:` on both nodes), and add
+   `[[wikilinks]]` in prose. Attach new techniques to their `vuln-class` hub node.
+5. **Rebuild `INDEX.md`** — `add`, `reinforce` and `link` rebuild it themselves; after
+   hand edits run `python3 "$KBPY" reindex`. Pass `--graph <name>` to every one of these
+   for a non-default graph. Do not hand-edit INDEX.md; it is generated (section 6).
 6. **Append to `JOURNAL.md`** a dated entry: what was added, what was reinforced,
    what was superseded (one or two lines each). This is the audit trail of how the
    graph grew.
