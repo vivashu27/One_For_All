@@ -23,6 +23,12 @@ Usage:
   python3 kb.py pin <slug> [--off]      Pin (or unpin) a node to force it to the top.
   python3 kb.py stats                   Totals + the current top of the priority graph.
   python3 kb.py reindex                 Rebuild INDEX.md from the nodes (run after writing nodes).
+  python3 kb.py add <slug> --title T --type T [--tags a,b] [--phase p,q] [--rule R] [--summary S]
+                     [--vuln-class x] [--related a,b] [--confidence C] [--pin]
+      Create a node with the full schema (the only way new nodes should be written).
+  python3 kb.py reinforce <slug>        Confirmed again: reinforced+1, updated, confidence ladder.
+  python3 kb.py link <slug> <other>     Reciprocal related: edge.
+      Write commands take exactly one --graph and rebuild its INDEX.md.
 
 --kb defaults to ~/.claude/bug-bounty-knowledge.
 """
@@ -141,6 +147,11 @@ def _int(x):
         return int(x)
     except (ValueError, TypeError):
         return 0
+
+
+def _as_list(v):
+    """A frontmatter list; a hand edit can leave a bare scalar ('related: burp') — one item, not letters."""
+    return [x for x in ([v] if isinstance(v, str) else (v or [])) if x]
 
 
 def _truthy(x):
@@ -371,7 +382,7 @@ def graph_node(n):
         "vuln_class": m.get("vuln_class", []) or [],
         "confidence": m.get("confidence", "low"),
         "reinforced": _int(m.get("reinforced", 0)),
-        "related": [r for r in (m.get("related", []) or []) if r],
+        "related": _as_list(m.get("related")),
         "summary": n["summary"],
         "phase": node_phases(n),
         "rule": str(m.get("rule") or ""),
@@ -392,6 +403,96 @@ TYPE_HEADING = {
     "reporting": "Reporting",
     "vuln-class": "Vuln Classes (hubs)",
 }
+# type -> body sections a new node is scaffolded with
+TYPE_SECTIONS = {
+    "technique": ["When to use", "Steps", "Gotchas", "Seen working"],
+    "tool": ["What it does", "Best for", "Key commands or config", "Pairs with"],
+    "reference": ["URL", "Why it's worth it", "Jump to for"],
+    "lesson": ["What happened", "Takeaway", "Apply next time"],
+    "workflow": ["Goal", "Steps", "Tools used", "Output"],
+    "reporting": ["Principle", "Template or phrasing", "Avoid"],
+    "vuln-class": ["What it is", "Where it hides", "Techniques (links)", "Impact"],
+}
+
+
+def _one_line(s):
+    """A frontmatter scalar: newlines folded so a value can never add keys."""
+    return " ".join(str(s or "").split())
+
+
+def _fm_list(items):
+    """An inline [list]: commas and brackets dropped so one item can't become two."""
+    items = [_one_line(re.sub(r"[\[\],]", " ", str(x))) for x in (items or [])]
+    return "[" + ", ".join(x for x in items if x) + "]"
+
+
+def create_node(kb, slug, title, ntype="technique", tags=(), summary="", phase=None, rule="",
+                vuln_class=(), related=(), confidence="low", source="assessment", pin=False):
+    """Write a new node with the full schema. The one place a node's frontmatter is born.
+    Raises ValueError for a bad slug/type/phase/confidence, FileExistsError if it exists."""
+    p = node_path(kb, slug)
+    if ntype not in TYPE_ORDER:
+        raise ValueError(f"type must be one of {TYPE_ORDER}")
+    phase = [str(x).strip().lower() for x in (phase or ["all"]) if str(x).strip()] or ["all"]
+    if any(x not in PHASES + ["all"] for x in phase):
+        raise ValueError(f"phase must be from {PHASES + ['all']}")
+    if confidence not in CONF:
+        raise ValueError(f"confidence must be one of {list(CONF)}")
+    if any(not SLUG_RE.match(str(r)) for r in related) or slug in related:
+        raise ValueError("related entries must be other nodes' slugs")
+    title, t = _one_line(title) or slug, datetime.date.today().isoformat()
+    text = "\n".join([
+        "---", f"id: {slug}", f"title: {title}", f"type: {ntype}", f"tags: {_fm_list(tags)}",
+        f"vuln_class: {_fm_list(vuln_class)}", f"related: {_fm_list(related)}",
+        f"confidence: {confidence}", "reinforced: 0", "uses: 0", f"pin: {'true' if pin else 'false'}",
+        f"phase: {_fm_list(phase)}", f"rule: {_one_line(rule)}", "enabled: true",
+        f"created: {t}", f"updated: {t}", f"source: {_one_line(source)}", "---", "",
+        f"# {title}", "", f"**Summary:** {_one_line(summary) or 'TODO — one or two sentences.'}", "",
+        *[f"## {s}\n" for s in TYPE_SECTIONS[ntype]],
+        "## Related", "".join(f"[[{r}]] · " for r in related).rstrip(" ·"),
+    ])
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tmp-", suffix=".tmp")   # owner-only, like write_text
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        os.link(tmp, p)   # whole file appears at once; FileExistsError if the slug is taken
+    finally:
+        os.unlink(tmp)
+    return p
+
+
+def reinforce_node(kb, slug):
+    """This assessment independently confirmed the node: reinforced += 1, updated = today,
+    confidence climbs the ladder (>=1 medium, >=2 high, never down). Returns (reinforced, confidence)."""
+    p = node_path(kb, slug)
+    m, _ = parse_frontmatter(read_text(p) or "")
+    if not m:
+        raise FileNotFoundError(p)
+    n = _int(m.get("reinforced", 0)) + 1
+    conf = max(CONF.get(str(m.get("confidence", "low")).strip().lower(), 1), 3 if n >= 2 else 2)
+    conf = next(k for k, v in CONF.items() if v == conf)
+    set_meta(p, {"reinforced": str(n), "confidence": conf, "updated": datetime.date.today().isoformat()})
+    return n, conf
+
+
+def link_nodes(kb, a, b):
+    """Add a <-> b to both nodes' related: (graph edges are reciprocal). Returns False if
+    both edges already existed. Raises FileNotFoundError / ValueError before writing anything."""
+    if a == b:
+        raise ValueError("a node cannot link to itself")
+    ps = {s: node_path(kb, s) for s in (a, b)}
+    metas = {s: parse_frontmatter(read_text(p) or "")[0] for s, p in ps.items()}
+    for s, m in metas.items():
+        if not m:
+            raise FileNotFoundError(ps[s])
+    changed = False
+    for s, other in ((a, b), (b, a)):
+        rel = _as_list(metas[s].get("related"))
+        if other not in rel:
+            set_meta(ps[s], {"related": _fm_list(rel + [other]), "updated": datetime.date.today().isoformat()})
+            changed = True
+    return changed
 
 
 def reindex(kb, name):
@@ -586,6 +687,62 @@ def cmd_reindex(a):
         print(f"{name}: INDEX.md rebuilt ({reindex(p, name)} node(s))")
 
 
+def _write_root(a):
+    """The one graph a write command targets. Never creates a graph implicitly."""
+    rs = roots(a)
+    if len(rs) != 1:
+        raise ValueError("write commands take exactly one --graph")
+    name, p = rs[0]
+    if name != "default" and not os.path.isdir(p):
+        raise ValueError(f"no such graph: {name} (create it with: kb.py new {name})")
+    return name, p
+
+
+def _csv(s):
+    return [x.strip() for x in (s or "").split(",") if x.strip()]
+
+
+def _write_cmd(fn):
+    """Run one node write, report missing/duplicate nodes as a clean error, then rebuild INDEX."""
+    def run(a):
+        name, p = _write_root(a)
+        try:
+            msg = fn(a, p)
+        except (FileExistsError, FileNotFoundError) as e:
+            what = "already exists" if isinstance(e, FileExistsError) else "not found"
+            print(f"error: node {what}: {os.path.splitext(os.path.basename(str(e.filename2 or e.filename or e)))[0]}",
+                  file=sys.stderr)
+            return 1
+        reindex(p, name)
+        print(f"{name}: {msg}")
+    return run
+
+
+@_write_cmd
+def cmd_add(a, p):
+    create_node(p, a.slug, a.title or a.slug, a.type, _csv(a.tags), a.summary or "", _csv(a.phase),
+                a.rule or "", _csv(a.vuln_class), _csv(a.related), a.confidence, pin=a.pin)
+    missing = []
+    for r in _csv(a.related):   # edges are reciprocal; a target that doesn't exist yet stays one-way
+        if os.path.exists(node_path(p, r)):
+            link_nodes(p, a.slug, r)
+        else:
+            missing.append(r)
+    return (f"created {a.slug} — fill its sections with your editor, then reinforce/link as needed"
+            + (f"\n  note: no node yet for related {', '.join(missing)} (one-way until it exists)" if missing else ""))
+
+
+@_write_cmd
+def cmd_reinforce(a, p):
+    n, conf = reinforce_node(p, a.slug)
+    return f"{a.slug}: reinforced → {n}, confidence → {conf}"
+
+
+@_write_cmd
+def cmd_link(a, p):
+    return f"{a.slug} ↔ {a.other}: " + ("linked" if link_nodes(p, a.slug, a.other) else "already linked")
+
+
 def cmd_graphs(a):
     rows = all_graphs()
     print(f"# {len(rows)} knowledge graph(s)   [name  nodes(enabled/total)  path]")
@@ -733,6 +890,17 @@ def main():
     dl = sub.add_parser("delete"); dl.add_argument("name"); dl.add_argument("--yes", action="store_true",
         help="confirm non-interactively (required when stdin is not a TTY)"); dl.set_defaults(fn=cmd_delete)
     rn = sub.add_parser("rename"); rn.add_argument("old"); rn.add_argument("new"); rn.set_defaults(fn=cmd_rename)
+    ad = sub.add_parser("add", help="create a node with the full schema (refuses an existing slug)")
+    ad.add_argument("slug"); ad.add_argument("--title"); ad.add_argument("--type", default="technique", choices=TYPE_ORDER)
+    ad.add_argument("--tags"); ad.add_argument("--vuln-class"); ad.add_argument("--related")
+    ad.add_argument("--phase", help="comma list of " + ",".join(PHASES + ["all"]) + " (default: all)")
+    ad.add_argument("--rule"); ad.add_argument("--summary")
+    ad.add_argument("--confidence", default="low", choices=list(CONF))
+    ad.add_argument("--pin", action="store_true", help="make it a standing rule (forces it to the top)"); ad.set_defaults(fn=cmd_add)
+    rf = sub.add_parser("reinforce", help="this assessment confirmed it: reinforced+1, climb the confidence ladder")
+    rf.add_argument("slug"); rf.set_defaults(fn=cmd_reinforce)
+    lk = sub.add_parser("link", help="add a reciprocal related: edge between two nodes")
+    lk.add_argument("slug"); lk.add_argument("other"); lk.set_defaults(fn=cmd_link)
     nw = sub.add_parser("new"); nw.add_argument("name"); nw.add_argument("--seed", action="store_true",
         help="copy the shipped bug-bounty seed nodes into the new graph (default: empty)"); nw.set_defaults(fn=cmd_new)
 

@@ -35,7 +35,7 @@ WRITE_LOCK = threading.RLock()   # serialises read-modify-write so edits cannot 
 # CLI and the web UI end up being used together routinely.
 import kb as kblib   # always beside this file; owns node files, the parser and graph paths
 from kb import (parse_frontmatter, update_frontmatter, nodes_dir, node_path,
-                read_text, write_text, SLUG_RE, TYPE_ORDER)
+                read_text, write_text, SLUG_RE)
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TOKEN = ""
 
@@ -73,33 +73,6 @@ def build_graph(kb):
                     seen.add(key)
                     edges.append({"source": node["id"], "target": tgt})
     return {"nodes": out_nodes, "edges": edges, "count": len(out_nodes)}
-
-
-def scaffold(slug, title, ntype, tags, summary):
-    tags = tags or []
-    taglist = "[" + ", ".join(tags) + "]"
-    t = today()
-    return (
-        "---\n"
-        f"id: {slug}\n"
-        f"title: {title}\n"
-        f"type: {ntype}\n"
-        f"tags: {taglist}\n"
-        "vuln_class: []\n"
-        "related: []\n"
-        "confidence: low\n"
-        "reinforced: 0\n"
-        "uses: 0\n"
-        "enabled: true\n"
-        f"created: {t}\n"
-        f"updated: {t}\n"
-        "source: assessment\n"
-        "---\n\n"
-        f"# {title}\n\n"
-        f"**Summary:** {summary or 'TODO — one or two sentences.'}\n\n"
-        "## Notes\n\n"
-        "## Related\n"
-    )
 
 
 def graph_name_for(kb):
@@ -338,19 +311,17 @@ class Handler(BaseHTTPRequestHandler):
             slug = (d.get("slug") or "").strip().lower()
             if not SLUG_RE.match(slug):
                 return self._json({"error": "slug must be lowercase kebab-case [a-z0-9-]"}, 400)
-            try:
-                p = node_path(kb, slug)
-            except ValueError:
-                return self._json({"error": "invalid slug"}, 400)
-            if os.path.exists(p):
-                return self._json({"error": "node already exists"}, 409)
-            ntype = d.get("type", "technique")
-            if ntype not in TYPE_ORDER:
-                return self._json({"error": f"type must be one of {TYPE_ORDER}"}, 400)
             tags = d.get("tags") or []
             if isinstance(tags, str):
                 tags = [t.strip() for t in tags.split(",") if t.strip()]
-            write_text(p, scaffold(slug, d.get("title") or slug, ntype, tags, d.get("summary", "")))
+            phase = d.get("phase") or None
+            if not (phase is None or isinstance(phase, list)) or not isinstance(tags, list):
+                return self._json({"error": "tags and phase must be lists"}, 400)
+            try:   # ValueError (bad slug/type/phase) → 400 in do_POST
+                kblib.create_node(kb, slug, d.get("title") or slug, d.get("type") or "technique", tags,
+                                  d.get("summary") or "", phase, d.get("rule") or "")
+            except FileExistsError:
+                return self._json({"error": "node already exists"}, 409)
             regenerate_index(kb)
             return self._json({"ok": True, "slug": slug})
         m = re.match(r"^/api/node/([^/]+)/enabled$", path)
