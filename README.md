@@ -1,5 +1,7 @@
 # One_For_All
 
+![Every hunt teaches the next one: agents write what they learn into a linked markdown graph, then recall only the nodes a task needs](docs/poster.png)
+
 A Claude Code plugin that gives AI agents a **compounding knowledge graph** for bug
 bounty and security assessments. Knowledge learned in one session — techniques,
 tools, references, lessons, and reporting insights — is captured, deduped, linked,
