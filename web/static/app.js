@@ -40,7 +40,7 @@ async function api(method, path, body, retried) {
   if (res.status === 401 && !TOKEN && !retried && await login()) return api(method, path, body, true);
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("json") ? await res.json() : await res.text();
-  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || res.statusText), { data });
   return data;
 }
 // Graph server (shared graphs): the personal token goes into an HttpOnly cookie, never the URL.
@@ -517,7 +517,15 @@ async function saveNode() {
     status("Saved.", "ok");
     await refreshGraph();
     await openNode(id);
-  } catch (e) { status("Save failed: " + e.message, "err"); }
+  } catch (e) {
+    const cur = e.data && e.data.raw !== undefined ? e.data : null;
+    if (cur) {   // shared graph conflict: show their version, keep yours in the editor, retry against theirs
+      $("#node-detail").dataset.version = String(cur.version);
+      $("#nd-rendered").hidden = false;
+      $("#nd-rendered").innerHTML = `<p>Current v${cur.version} by ${escapeHtml(cur.author)}. Your text is still in the editor: merge, then save again.</p><pre>${escapeHtml(cur.raw)}</pre>`;
+    }
+    status("Save failed: " + e.message, "err");
+  }
 }
 async function deleteNode() {
   const id = $("#node-detail").dataset.id;
@@ -539,7 +547,8 @@ async function showHistory() {
     const el = $("#nd-rendered");
     el.hidden = false; $("#nd-editor").hidden = true;
     el.innerHTML = r.revisions.map((v) => `<details><summary>v${v.version} · ${escapeHtml(v.author)} · ${escapeHtml(v.at)} `
-      + `<button class="btn tiny" data-rev="${v.version}">Restore</button></summary><pre>${escapeHtml(v.raw)}</pre></details>`).join("");
+      + (state.role === "reader" ? "" : `<button class="btn tiny" data-rev="${v.version}">Restore</button>`)
+      + `</summary><pre>${escapeHtml(v.raw)}</pre></details>`).join("");
     el.querySelectorAll("button[data-rev]").forEach((b) => (b.onclick = () => restoreRevision(id, Number(b.dataset.rev))));
   } catch (e) { status("History failed: " + e.message, "err"); }
 }

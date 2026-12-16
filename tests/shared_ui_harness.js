@@ -4,7 +4,7 @@
 const fs = require("fs");
 const P = require("path").resolve(__dirname, "..", "web/static/app.js");
 let src = fs.readFileSync(P, "utf8").replace(/\n\s*init\(\);\s*$/, "\n");
-src += "\n;return { state, refreshGraph, openNode, saveNode, saveLayout, restoreRevision, api };";
+src += "\n;return { state, refreshGraph, openNode, saveNode, saveLayout, restoreRevision, showHistory, api };";
 
 function mkEl(tag) {
   const cls = new Set();
@@ -39,7 +39,9 @@ const fetch = async (url, opts = {}) => {
   if (p === "/api/graph") return res(200, { nodes: [{ id: "idor", title: "IDOR", type: "technique", tags: [], related: [], enabled: true }], edges: [], count: 1, role: ROLE });
   if (p === "/api/layout") return res(200, { positions: {} });
   if (p === "/api/node/idor" && m === "GET") return res(200, { slug: "idor", meta: { title: "IDOR", enabled: true }, body: "b", raw: "---\nid: idor\n---\nb\n", version: 4, author: "bob" });
-  if (p === "/api/node/idor" && m === "PUT") return bodies["PUT /api/node/idor"].version === 4 ? res(200, { ok: true, version: 5 }) : res(409, { error: "idor changed since you loaded it" });
+  if (p === "/api/node/idor" && m === "PUT") return bodies["PUT /api/node/idor"].version === 4 ? res(200, { ok: true, version: 5 })
+    : res(409, { error: "idor changed since you loaded it", version: 6, author: "carol", raw: "---\nid: idor\n---\ncarol's text\n" });
+  if (p === "/api/node/idor/revisions") return res(200, { revisions: [{ version: 1, author: "bob", at: "t", raw: "r" }] });
   return res(200, { ok: true });
 };
 let promptReply = "ofa_good";
@@ -59,6 +61,9 @@ const ck = (n, c) => out.push([n, !!c]);
   ck("reader: no edit/new/import/toggle/tidy", ["#btn-edit", "#btn-new", "#btn-import", "#btn-toggle", "#btn-tidy"].every(s => $(s).hidden));
   ck("reader: no delete", $("#btn-delete").hidden);
   ck("shared graph shows History", $("#btn-history").hidden === false);
+  $("#node-detail").dataset.id = "idor";
+  await app.showHistory();
+  ck("readers get no Restore button", !$("#nd-rendered").innerHTML.includes("Restore"));
   app.state.pos = { idor: [1, 2] };
   await app.saveLayout(["idor"]);
   ck("reader drags are not saved", !calls.includes("PUT /api/layout"));
@@ -75,12 +80,19 @@ const ck = (n, c) => out.push([n, !!c]);
   await app.saveNode();
   ck("save sends the version it read", bodies["PUT /api/node/idor"].version === 4);
   $("#node-detail").dataset.version = "3";
+  $("#nd-raw").value = "---\nid: idor\n---\nmy new text\n";
   await app.saveNode();
   ck("a stale save shows the server's conflict", $("#status").textContent.includes("changed since you loaded it"));
+  ck("conflict shows their version", $("#nd-rendered").innerHTML.includes("carol&#39;s text") && $("#nd-rendered").innerHTML.includes("v6 by carol"));
+  ck("retry is based on their version", $("#node-detail").dataset.version === "6");
+  ck("your text stays in the editor", $("#nd-raw").value.includes("my new text"));
 
   await app.restoreRevision("idor", 2);
   ck("restore posts the chosen revision", bodies["POST /api/node/idor/revert"].version === 2);
 
+  $("#node-detail").dataset.id = "idor";
+  await app.showHistory();
+  ck("writers get Restore", $("#nd-rendered").innerHTML.includes("Restore"));
   ROLE = "admin"; await app.refreshGraph();
   ck("admin: delete shown", $("#btn-delete").hidden === false);
 
