@@ -37,8 +37,8 @@ once. Personal graphs stay plain markdown, and large ones now search much faster
 - **Personal graphs search faster.** A disposable SQLite index (`.search-index.sqlite`, beside `nodes/`)
   narrows which files `query` and the prompt hook read. Results are identical to a full scan, hand edits
   are seen, and deleting the file is always safe. At 20,000 nodes a search went from 8.5 s to 0.7–1.4 s.
-- **Docs:** `GLOSSARY.md` (domain terms), `docs/adr/0001-0003` (why SQLite + Tantivy instead of
-  Elasticsearch, why only the server is Rust, why only admins make rules), README "Shared graphs".
+- **Docs:** `docs/adr/0001-0003` (why an embedded SQLite + Tantivy engine, why only the server is Rust,
+  why only admins make rules), README "Shared graphs".
 
 ### Upgrading
 - Personal graphs need nothing. The first search on a large graph builds the index once (about 10 s at

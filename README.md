@@ -109,7 +109,7 @@ passes it as `--kb`), the target name must be free, and it must be a valid graph
 
 A **shared graph** lives on a **graph server** (`server/`, one Rust binary: SQLite store, Tantivy
 search) so several people's agents and web UIs can read and write it at once. Personal graphs stay
-plain markdown on your machine. Why it is built this way: `docs/adr/`; terms: `GLOSSARY.md`.
+plain markdown on your machine. Why it is built this way: `docs/adr/`.
 
 ```bash
 # on the host (build once: cd server && cargo build --release)
