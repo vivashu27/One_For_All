@@ -28,7 +28,7 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 
 /* ----------------------------- API ----------------------------- */
-async function api(method, path, body) {
+async function api(method, path, body, retried) {
   const headers = {};
   if (TOKEN) headers["X-KB-Token"] = TOKEN;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -37,10 +37,27 @@ async function api(method, path, body) {
   const res = await fetch(url, {
     method, headers, body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401 && !TOKEN && !retried && await login()) return api(method, path, body, true);
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("json") ? await res.json() : await res.text();
-  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || res.statusText), { data });
   return data;
+}
+// Graph server (shared graphs): the personal token goes into an HttpOnly cookie, never the URL.
+async function login() {
+  const t = prompt("This graph server needs your personal token (kept in a cookie, never in the URL):");
+  if (!t) return false;
+  const res = await fetch("/api/session", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: t.trim() }),
+  });
+  return res.ok;
+}
+// Shared graphs send the member's role; personal graphs send none and keep every control.
+function applyRole() {
+  const r = state.role, write = r !== "reader", admin = !r || r === "admin";
+  ["#btn-new", "#btn-import", "#btn-edit", "#btn-toggle", "#btn-tidy"].forEach((s) => ($(s).hidden = !write));
+  $("#btn-delete").hidden = !admin;
+  $("#btn-history").hidden = !r;
 }
 function status(msg, kind) {
   const el = $("#status");
@@ -395,13 +412,15 @@ function attachDrag(g, n) {
 }
 // Send only the ids that moved; the server merges them, so two tabs don't overwrite each other.
 async function saveLayout(ids) {
+  if (state.role === "reader") return;   // a reader's drags stay in this browser
   const positions = {};
   ids.forEach((id) => (positions[id] = state.pos[id]));
   try { await api("PUT", "/layout", { positions }); }
   catch (e) { status("Couldn't save the layout: " + e.message, "err"); }
 }
 function tidyGraph() {
-  if (!confirm("Tidy re-arranges every node and replaces the positions you've set. Continue?")) return;
+  if (!confirm(state.role ? "Tidy re-lays the graph for ALL members of this shared graph. Continue?"
+    : "Tidy re-arranges every node and replaces the positions you've set. Continue?")) return;
   const target = tidyLayout(state.graph.nodes, ...canvasSize());
   const from = {};
   Object.keys(target).forEach((id) => (from[id] = (state.pos[id] || target[id]).slice()));
@@ -450,13 +469,15 @@ async function openNode(id) {
     const n = await api("GET", "/node/" + encodeURIComponent(id));
     detail.dataset.id = id;
     detail.dataset.raw = n.raw;
+    detail.dataset.version = n.version === undefined ? "" : String(n.version);
     const isEnabled = String(n.meta.enabled).toLowerCase() !== "false";
     detail.dataset.enabled = isEnabled ? "1" : "0";
     const tbtn = $("#btn-toggle");
     tbtn.textContent = isEnabled ? "⏻ Disable" : "⏻ Enable";
     tbtn.className = "btn " + (isEnabled ? "is-on" : "is-off");
     $("#nd-title").textContent = n.meta.title || id;
-    $("#nd-meta").innerHTML = (isEnabled ? "" : `<span class="chip disabled-badge">disabled</span>`) + metaChips(n.meta);
+    $("#nd-meta").innerHTML = (isEnabled ? "" : `<span class="chip disabled-badge">disabled</span>`) + metaChips(n.meta)
+      + (n.author ? `<span class="chip">v${n.version} · by ${escapeHtml(n.author)}</span>` : "");
     $("#nd-rendered").innerHTML = renderMarkdown(n.body || "");
     wireWikilinks($("#nd-rendered"));
     $("#nd-rendered").hidden = false;
@@ -490,15 +511,26 @@ function exitEdit() {
 async function saveNode() {
   const id = $("#node-detail").dataset.id;
   try {
-    await api("PUT", "/node/" + encodeURIComponent(id), { raw: $("#nd-raw").value });
+    const body = { raw: $("#nd-raw").value }, v = $("#node-detail").dataset.version;
+    if (v) body.version = Number(v);   // shared graphs refuse an edit made on a stale version
+    await api("PUT", "/node/" + encodeURIComponent(id), body);
     status("Saved.", "ok");
     await refreshGraph();
     await openNode(id);
-  } catch (e) { status("Save failed: " + e.message, "err"); }
+  } catch (e) {
+    const cur = e.data && e.data.raw !== undefined ? e.data : null;
+    if (cur) {   // shared graph conflict: show their version, keep yours in the editor, retry against theirs
+      $("#node-detail").dataset.version = String(cur.version);
+      $("#nd-rendered").hidden = false;
+      $("#nd-rendered").innerHTML = `<p>Current v${cur.version} by ${escapeHtml(cur.author)}. Your text is still in the editor: merge, then save again.</p><pre>${escapeHtml(cur.raw)}</pre>`;
+    }
+    status("Save failed: " + e.message, "err");
+  }
 }
 async function deleteNode() {
   const id = $("#node-detail").dataset.id;
-  if (!confirm(`Delete node "${id}"? This removes the file. (Links from other nodes are not auto-cleaned.)`)) return;
+  if (!confirm(state.role ? `Delete node "${id}" for every member? An admin can restore it for 30 days.`
+    : `Delete node "${id}"? This removes the file. (Links from other nodes are not auto-cleaned.)`)) return;
   try {
     await api("DELETE", "/node/" + encodeURIComponent(id));
     status("Deleted.", "ok");
@@ -507,6 +539,27 @@ async function deleteNode() {
     $("#node-empty").hidden = false;
     await refreshGraph();
   } catch (e) { status("Delete failed: " + e.message, "err"); }
+}
+async function showHistory() {
+  const id = $("#node-detail").dataset.id;
+  try {
+    const r = await api("GET", "/node/" + encodeURIComponent(id) + "/revisions");
+    const el = $("#nd-rendered");
+    el.hidden = false; $("#nd-editor").hidden = true;
+    el.innerHTML = r.revisions.map((v) => `<details><summary>v${v.version} · ${escapeHtml(v.author)} · ${escapeHtml(v.at)} `
+      + (state.role === "reader" ? "" : `<button class="btn tiny" data-rev="${v.version}">Restore</button>`)
+      + `</summary><pre>${escapeHtml(v.raw)}</pre></details>`).join("");
+    el.querySelectorAll("button[data-rev]").forEach((b) => (b.onclick = () => restoreRevision(id, Number(b.dataset.rev))));
+  } catch (e) { status("History failed: " + e.message, "err"); }
+}
+async function restoreRevision(id, v) {
+  if (!confirm(`Restore v${v} of "${id}"? It is saved as a new revision, so nothing is lost.`)) return;
+  try {
+    await api("POST", "/node/" + encodeURIComponent(id) + "/revert", { version: v });
+    status(`Restored v${v}.`, "ok");
+    await refreshGraph();
+    await openNode(id);
+  } catch (e) { status("Restore failed: " + e.message, "err"); }
 }
 async function toggleEnabled(id, enable) {
   try {
@@ -594,6 +647,8 @@ async function refreshGraph() {
     state.posFor === name ? null : api("GET", "/layout").catch(() => ({ positions: {} })),
   ]);
   state.graph = graph;
+  state.role = graph.role || null;
+  applyRole();
   if (layout) { state.pos = layout.positions || {}; state.posFor = name; state.view = null; }
   renderSidebar();
   if ($("#view-graph").classList.contains("active")) buildGraphDOM();
@@ -711,6 +766,7 @@ function wireEvents() {
   $("#btn-cancel").onclick = exitEdit;
   $("#btn-save").onclick = saveNode;
   $("#btn-delete").onclick = deleteNode;
+  $("#btn-history").onclick = showHistory;
   $("#btn-toggle").onclick = () => {
     const d = $("#node-detail");
     toggleEnabled(d.dataset.id, d.dataset.enabled === "0");  // if currently off → enable

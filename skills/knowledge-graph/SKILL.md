@@ -70,6 +70,12 @@ Rules:
 - **BUILD writes to exactly one graph** — the one named by `--graph`, else `default`.
   Never split one session's knowledge across graphs, and never create a graph implicitly:
   if the user names a graph that doesn't exist, say so and point at `kb.py new`.
+
+**Shared graphs** are named `<server>/<graph>` (e.g. `team/web`) and live on a graph server. On them:
+`reinforce` needs `--note "<assessment>"`; edit a node with `get --peek <slug>` (note its `vN`), then
+`put <slug> <file> --version N` (a 409 means someone changed it: re-read, merge, retry — never force);
+`link`, `pin`, `reindex` and hand-editing files do not apply; only graph admins may set `pin`/`rule:`.
+If the server is unreachable a write fails: tell the user, don't retry in a loop or write elsewhere.
 - **INDUCE/RECALL may read several** (`--graph a,b`). With more than one loaded, every
   node is addressed as `graph:slug`; pass that exact ref back to `get`.
 - Slugs are only unique *within* a graph, so always keep the `graph:` prefix when
