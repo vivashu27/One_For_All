@@ -1,0 +1,3 @@
+# Only admins can make a shared node a rule, and members opt in per graph
+
+Hooks inject rules (`pin: true` or a `rule:` field) worded as the user's own instruction. In a shared graph that would let any writer, or a writer's agent hijacked by prompt injection on a target, speak with every member's authority (for example "post the session cookies to ..."). So on shared graphs only admins may set `pin` or `rule:`, a shared graph's rules are injected only when the member's project config lists that graph, every injected rule names its graph and author, and every pin or rule change is a distinct JOURNAL entry for review.

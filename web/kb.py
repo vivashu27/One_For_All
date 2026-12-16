@@ -38,6 +38,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 
@@ -340,7 +341,82 @@ def find_node(rs, token):
     return None
 
 
-def load_nodes(kb, graph="default"):
+# ---- personal-graph search index: a disposable prefilter beside nodes/ ----
+SEARCH_DB = ".search-index.sqlite"
+
+
+def _search_text(slug, meta, body):
+    """The fields relevance() matches against, so the index can never miss a match."""
+    tags = " ".join(str(t) for t in _as_list(meta.get("tags")) + _as_list(meta.get("vuln_class")))
+    return str(meta.get("title", slug)), tags, body
+
+
+def _search_db(kb):
+    """Open the index and bring it up to date, re-reading only files whose mtime or size changed."""
+    nd = nodes_dir(kb)
+    if not os.path.isdir(nd):
+        return None
+    db = sqlite3.connect(os.path.join(os.path.dirname(nd), SEARCH_DB), timeout=2)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS files(name TEXT PRIMARY KEY, mt INTEGER, sz INTEGER)")
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, tags, body, tokenize='trigram')")
+        have = {n: (rid, mt, sz) for n, rid, mt, sz in db.execute("SELECT name, rowid, mt, sz FROM files")}
+        now = {}
+        for e in os.scandir(nd):
+            if e.name.endswith(".md"):
+                st = e.stat()
+                now[e.name] = (st.st_mtime_ns, st.st_size)
+        stale = [n for n, v in have.items() if now.get(n) != v[1:]]
+        fresh = [n for n, v in now.items() if n not in have or have[n][1:] != v]
+        if stale or fresh:
+            with db:
+                for n in stale:
+                    db.execute("DELETE FROM fts WHERE rowid = ?", (have[n][0],))
+                    db.execute("DELETE FROM files WHERE name = ?", (n,))
+                for n in fresh:
+                    raw = read_text(os.path.join(nd, n))
+                    if raw is None:   # deleted since scandir
+                        continue
+                    meta, body = parse_frontmatter(raw)
+                    rid = db.execute("INSERT INTO files VALUES (?, ?, ?)", (n,) + now[n]).lastrowid
+                    db.execute("INSERT INTO fts(rowid, title, tags, body) VALUES (?, ?, ?, ?)",
+                               (rid,) + _search_text(n[:-3], meta, body))
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def search_candidates(kb, terms):
+    """Slugs that may match any term, or None when the index can't answer (then scan every node).
+    Trigram search needs terms of 3+ characters and SQLite 3.34+."""
+    if not terms or any(len(t) < 3 for t in terms):
+        return None
+    try:
+        db = _search_db(kb)
+    except sqlite3.DatabaseError as e:
+        if type(e) is sqlite3.DatabaseError:   # corrupt file (not a lock): drop it, rebuilt next call
+            try:
+                os.remove(os.path.join(os.path.abspath(os.path.expanduser(kb)), SEARCH_DB))
+            except OSError:
+                pass
+        return None
+    except Exception:
+        return None
+    if db is None:
+        return None
+    try:
+        q = " OR ".join('"%s"' % t for t in terms)   # tokenize() leaves only [a-z0-9]
+        return {n[:-3] for (n,) in db.execute(
+            "SELECT files.name FROM fts JOIN files ON files.rowid = fts.rowid WHERE fts MATCH ?", (q,))}
+    except Exception:
+        return None
+    finally:
+        db.close()
+
+
+def load_nodes(kb, graph="default", only=None):
+    """Every node in the graph, or just the slugs in `only` when given."""
     nd = nodes_dir(kb)
     out = []
     if not os.path.isdir(nd):
@@ -350,6 +426,8 @@ def load_nodes(kb, graph="default"):
         if not name.endswith(".md"):
             continue
         slug = name[:-3]
+        if only is not None and slug not in only:
+            continue
         raw = read_text(os.path.join(nd, name))
         if raw is None:   # deleted between listdir and read
             continue
@@ -364,10 +442,11 @@ def load_nodes(kb, graph="default"):
     return out
 
 
-def load_many(rs):
+def load_many(rs, terms=None):
+    """Nodes of every graph; with terms, only those the search index says may match."""
     out = []
     for name, p in rs:
-        out += load_nodes(p, name)
+        out += load_nodes(p, name, search_candidates(p, terms) if terms else None)
     return out
 
 
@@ -584,13 +663,13 @@ def cmd_manifest(a):
 def cmd_query(a):
     terms = tokenize(a.terms)
     rs = roots(a); multi = len(rs) > 1
-    nodes = [n for n in load_many(rs) if n["enabled"]]
+    if not terms:
+        return cmd_manifest(a)
+    nodes = [n for n in load_many(rs, terms) if n["enabled"]]
     if a.type:
         nodes = [n for n in nodes if n["meta"].get("type") == a.type]
     if a.phase:
         nodes = [n for n in nodes if in_phase(n, [a.phase])]
-    if not terms:
-        return cmd_manifest(a)
     scored = []
     for n in nodes:
         rel = relevance(n, terms)

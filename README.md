@@ -63,6 +63,11 @@ agent uses `query` → `get` to recall only the 1–3 relevant nodes. `get` bump
 node's `uses`, so relevance **compounds** the same way knowledge does. Disabled nodes are
 excluded from `manifest`/`query`; `--kb` defaults to `~/.claude/bug-bounty-knowledge`.
 
+Large graphs stay fast: `query` and the prompt hook keep a disposable search index
+(`.search-index.sqlite`, stdlib `sqlite3`) beside `nodes/`. It only narrows which files are
+read, so results are identical to a full scan; it is refreshed from file change times on every
+search, so hand edits are seen, and deleting it is always safe (the first search rebuilds it).
+
 ## Multiple knowledge graphs
 
 You can keep several independent graphs — e.g. one for web bug bounty, one for web3, one

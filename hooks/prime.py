@@ -68,11 +68,12 @@ def project_cfg(cwd):
     return g if g and g.get("rules") == "global" else None
 
 
-def load_nodes(cfg):
+def load_nodes(cfg, terms=None):
     out = []
     for name in cfg.get("graphs") or ["default"]:
         try:
-            out += kbmod.load_nodes(kbmod.resolve_graph(name), name)
+            p = kbmod.resolve_graph(name)
+            out += kbmod.load_nodes(p, name, kbmod.search_candidates(p, terms) if terms else None)
         except ValueError:
             continue
     return out
@@ -184,7 +185,7 @@ def on_prompt(inp, cfg, st):
     terms = [t for t in kbmod.tokenize(inp.get("prompt")) if len(t) >= 3 and t not in STOP]
     off, seen = set(cfg.get("disable") or []), set(st["shown"])
     hits = []
-    for n in load_nodes(cfg):
+    for n in (load_nodes(cfg, terms) if terms else []):
         if n["enabled"] and n["slug"] not in off and n["slug"] not in seen:
             rel = kbmod.relevance(n, terms)
             if rel >= RECALL_MIN:
