@@ -605,7 +605,11 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
             nodes.sort_by(|a, b| b.priority.total_cmp(&a.priority).then(a.row.slug.cmp(&b.row.slug)));
             let total = nodes.len();
             let top = qv("top").parse::<usize>().unwrap_or(0);
-            if top > 0 {
+            if qv("rules") == "1" {
+                // hooks: every rule, plus the top N others as pointers
+                let mut others = 0;
+                nodes.retain(|n| is_rule(&n.meta) || { others += 1; top == 0 || others <= top });
+            } else if top > 0 {
                 nodes.truncate(top);
             }
             ok(json!({"graph": g, "total": total, "nodes": nodes.iter().map(|n| compact(n, g, json!({}))).collect::<Vec<_>>()}))

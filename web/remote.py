@@ -1,0 +1,139 @@
+"""Client for shared graphs on a graph server, named <server>/<graph> (docs/adr/0001).
+Stdlib only. Servers are listed once per machine in ~/.claude/one-for-all-servers.json:
+
+    {"team": {"url": "https://graphs.example:8788"}}
+
+and each token sits in ~/.claude/one-for-all-tokens/<server> (or "token_file"), readable
+only by you. A bare graph name is always a personal graph, so nothing reaches a team by accident.
+"""
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SERVERS = "~/.claude/one-for-all-servers.json"
+TOKENS = "~/.claude/one-for-all-tokens"
+CACHE = "~/.claude/one-for-all-cache"
+HOOK_TIMEOUT = 1.5     # a hook must never hold up a prompt for long
+CLI_TIMEOUT = 15
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
+
+
+class RemoteError(Exception):
+    def __init__(self, msg, status=None, data=None, offline=False):
+        super().__init__(msg)
+        self.status, self.data, self.offline = status, data or {}, offline
+
+
+def is_shared(name):
+    return "/" in (name or "")
+
+
+def split(name):
+    if not NAME_RE.match(name or ""):
+        raise RemoteError(f"invalid shared graph name '{name}' (want <server>/<graph>, lowercase)")
+    return name.split("/", 1)
+
+
+def _server(server):
+    try:
+        with open(os.path.expanduser(SERVERS), encoding="utf-8") as fh:
+            cfg = json.load(fh).get(server)
+    except (OSError, ValueError, AttributeError):
+        cfg = None
+    if not isinstance(cfg, dict) or not cfg.get("url"):
+        raise RemoteError(f"unknown graph server '{server}': add {{\"{server}\": {{\"url\": \"https://...\"}}}} "
+                          f"to {SERVERS}")
+    url = cfg["url"].rstrip("/")
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise RemoteError(f"graph server '{server}' must use https:// (tokens never cross a network in clear)")
+    tf = os.path.expanduser(cfg.get("token_file") or os.path.join(TOKENS, server))
+    try:
+        st = os.stat(tf)
+        if st.st_mode & 0o077:
+            raise RemoteError(f"token file {tf} is readable by others: run  chmod 600 {tf}")
+        with open(tf, encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError:
+        raise RemoteError(f"no token for graph server '{server}': save yours in {tf} (chmod 600)")
+    return url, token
+
+
+def call(name, method, path, params=None, body=None, timeout=CLI_TIMEOUT):
+    """One API call against the graph a shared name points at. Raises RemoteError."""
+    server, graph = split(name)
+    return server_call(server, method, path, dict(params or {}, graph=graph), body, timeout, name)
+
+
+def server_call(server, method, path, params=None, body=None, timeout=CLI_TIMEOUT, name=None):
+    """One API call to a graph server; params may name the graph."""
+    name = name or server
+    url, token = _server(server)
+    q = {k: v for k, v in (params or {}).items() if v not in (None, "")}
+    req = urllib.request.Request(
+        f"{url}/api/{path}?{urllib.parse.urlencode(q)}", method=method,
+        data=None if body is None else json.dumps(body).encode("utf-8"),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return json.loads(raw) if r.headers.get_content_type() == "application/json" else raw
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read() or b"{}")
+        except ValueError:
+            data = {}
+        raise RemoteError(f"{name}: {data.get('error') or e.reason}", status=e.code, data=data)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RemoteError(f"graph server '{server}' unreachable ({getattr(e, 'reason', e)}); "
+                          "nothing was saved or queued", offline=True)
+
+
+def as_node(c, name):
+    """A server compact node in kb.load_nodes() shape, so ranking and hooks treat it alike."""
+    meta = {k: c.get(k) for k in ("title", "type", "tags", "vuln_class", "confidence", "reinforced", "uses",
+                                  "pin", "rule", "phase", "enabled")}
+    return {"slug": c["slug"], "meta": meta, "body": "", "raw": "", "summary": c.get("summary", ""),
+            "priority": c.get("priority", 0), "enabled": c.get("enabled", True), "graph": name,
+            "author": c.get("author", ""), "version": c.get("version"),
+            "match": c.get("match"), "rank": c.get("rank")}
+
+
+def _cache_path(name):
+    return os.path.join(os.path.expanduser(CACHE), name.replace("/", "__") + ".json")
+
+
+def rules_and_pointers(name, timeout=HOOK_TIMEOUT, top=30):
+    """Rules plus the top manifest for a hook. Falls back to the last copy fetched, with
+    each label saying how old it is; ([], None) when there is neither."""
+    p = _cache_path(name)
+    try:
+        nodes = call(name, "GET", "manifest", {"rules": "1", "top": top}, timeout=timeout)["nodes"]
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        tmp = p + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            json.dump({"at": time.time(), "nodes": nodes}, fh)
+        os.replace(tmp, p)
+        age = None
+    except RemoteError:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                d = json.load(fh)
+            nodes, age = d["nodes"], time.time() - d["at"]
+        except (OSError, ValueError, KeyError):
+            return [], None
+    out = []
+    for c in nodes:
+        n = as_node(c, name)
+        n["label"] = f"{name}:{n['slug']} by {n['author'] or '?'}" + (f", cached {_ago(age)}" if age is not None else "")
+        out.append(n)
+    return out, age
+
+
+def _ago(sec):
+    sec = max(0, int(sec))
+    return f"{sec // 3600}h ago" if sec >= 3600 else f"{sec // 60}m ago"

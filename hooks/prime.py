@@ -68,9 +68,25 @@ def project_cfg(cwd):
     return g if g and g.get("rules") == "global" else None
 
 
+def shared_nodes(name, terms):
+    """A shared graph's prompt hits, or its rules + pointers (from the cache, labelled so, when
+    the server is away). Opted in per project by listing the graph. [] on any failure."""
+    r = kbmod.remote
+    try:
+        if terms:
+            hits = r.call(name, "GET", "query", {"q": " ".join(terms), "top": RECALL_TOP}, timeout=r.HOOK_TIMEOUT)
+            return [r.as_node(c, name) for c in hits["nodes"]]
+        return r.rules_and_pointers(name)[0]
+    except Exception:
+        return []
+
+
 def load_nodes(cfg, terms=None):
     out = []
     for name in cfg.get("graphs") or ["default"]:
+        if kbmod.remote.is_shared(name):
+            out += shared_nodes(name, terms)
+            continue
         try:
             p = kbmod.resolve_graph(name)
             out += kbmod.load_nodes(p, name, kbmod.search_candidates(p, terms) if terms else None)
@@ -115,7 +131,7 @@ def save_state(p, st):
 
 
 def shown_slugs(block):
-    return re.findall(r"^- \(?([a-z0-9][a-z0-9-]*)", block, re.M)
+    return re.findall(r"^- \(?(?:[a-z0-9_-]+/[a-z0-9_-]+:)?([a-z0-9][a-z0-9-]*)", block, re.M)
 
 
 def pointer_note():
@@ -187,7 +203,8 @@ def on_prompt(inp, cfg, st):
     hits = []
     for n in (load_nodes(cfg, terms) if terms else []):
         if n["enabled"] and n["slug"] not in off and n["slug"] not in seen:
-            rel = kbmod.relevance(n, terms)
+            # a shared hit was already matched by the server, which holds the body we don't
+            rel = RECALL_MIN if n.get("match") is not None else kbmod.relevance(n, terms)
             if rel >= RECALL_MIN:
                 hits.append((rel, n["priority"], n))   # relevance first: a pin's +100 must not outrank a match
     hits.sort(key=lambda x: (-x[0], -x[1], x[2]["slug"]))
@@ -197,7 +214,7 @@ def on_prompt(inp, cfg, st):
     st["shown"] += [n["slug"] for n in top]
     return ("[One For All] Knowledge likely relevant to this prompt — load with "
             f"`python3 {KBPY} get <slug>` before acting:\n"
-            + "\n".join(f"- {n['slug']} — {n['summary'][:200]}" for n in top))
+            + "\n".join(f"- {kbmod.ref(n, kbmod.remote.is_shared(n['graph']))} — {n['summary'][:200]}" for n in top))
 
 
 def on_tool(inp, cfg, st):
