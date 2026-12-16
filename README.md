@@ -105,6 +105,51 @@ passes it as `--kb`), the target name must be free, and it must be a valid graph
 > server (`/One_For_All:serve-knowledge --stop`, then start it again) — its `--kb` still
 > points at the old directory.
 
+## Shared graphs (team)
+
+A **shared graph** lives on a **graph server** (`server/`, one Rust binary: SQLite store, Tantivy
+search) so several people's agents and web UIs can read and write it at once. Personal graphs stay
+plain markdown on your machine. Why it is built this way: `docs/adr/`; terms: `GLOSSARY.md`.
+
+```bash
+# on the host (build once: cd server && cargo build --release)
+graph-server add-user --data /srv/ofa alice          # prints alice's token once
+graph-server serve --data /srv/ofa --static web/static            # 127.0.0.1:8788
+graph-server serve --data /srv/ofa --bind 0.0.0.0:8788 --tls-cert c.pem --tls-key k.pem
+graph-server revoke --data /srv/ofa alice            # stops working at once
+```
+
+It refuses plain HTTP on anything but localhost (`--behind-https-proxy` if a proxy terminates TLS).
+On each client machine, name the server once and keep the token in a file only you can read:
+
+```bash
+echo '{"team": {"url": "https://graphs.example:8788"}}' > ~/.claude/one-for-all-servers.json
+mkdir -p ~/.claude/one-for-all-tokens && (umask 077; echo "$TOKEN" > ~/.claude/one-for-all-tokens/team)
+
+python3 web/kb.py publish default team/web           # copy a personal graph into a NEW shared one, once
+python3 web/kb.py --graph team/web query "ssrf"      # manifest / query / get / use work as usual
+python3 web/kb.py --graph default,team/web query "oauth"   # mixed: each graph ranks, merged by position
+python3 web/kb.py --graph team/web get --peek oauth-takeover   # header shows (vN by author)
+python3 web/kb.py --graph team/web put oauth-takeover node.md --version N   # stale N is refused
+python3 web/kb.py --graph team/web reinforce idor --note "acme 2026-12"     # once per member
+python3 web/kb.py export team/web web-copy           # copy back into a NEW personal graph, once
+```
+
+A name with a slash is always shared; a bare name is always personal, so a write can't reach the
+team by accident. Rules of a shared graph:
+
+| | reader | writer | admin |
+|---|---|---|---|
+| recall, browse, `get` (counts one use per member per day) | ✓ | ✓ | ✓ |
+| create, edit (version-checked), disable, reinforce, restore a revision, move the layout | | ✓ | ✓ |
+| set `pin`/`rule:` (hooks inject rules as *your* instructions), delete (held 30 days), members, rename | | | ✓ |
+
+Hooks use a shared graph only when the project's `.claude/one-for-all.json` lists it
+(`"graphs": ["team/web"]`). Injected shared rules name their graph and author; a hook waits at most
+1.5 s for the server and otherwise uses the last copy, marked `cached <age>`. Writes while the server
+is unreachable fail and nothing is queued. The web UI for a shared graph is served by the graph server
+itself (open its URL, paste your token once; it is kept in an HttpOnly cookie).
+
 ## Automatic awareness (no command needed)
 
 A `SessionStart` hook (`hooks/prime.py`) injects a tiny pointer (~1–2 sentences + the
