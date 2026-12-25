@@ -1,5 +1,5 @@
 """Shared graphs end to end: kb.py and the hooks against a real graph server (server/)."""
-import json, os, shutil, socket, subprocess, sys, tempfile, time
+import json, os, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "server", "target", "debug", "graph-server")
 if not os.path.exists(BIN):
@@ -26,7 +26,7 @@ def kb(*args, stdin=None):
 
 
 def hook(event, **kw):
-    inp = dict(hook_event_name=event, session_id="s1", cwd=PROJ, **kw)
+    inp = dict(dict(hook_event_name=event, session_id="s1", cwd=PROJ), **kw)
     t = time.time()
     r = subprocess.run([sys.executable, os.path.join(ROOT, "hooks", "prime.py")], input=json.dumps(inp),
                        capture_output=True, text=True, env=ENV)
@@ -119,13 +119,72 @@ try:
     ctx, _ = hook("UserPromptSubmit", prompt="look at ssrf against cloud metadata")
     ck("prompt recall reaches the shared graph", "srv/web:ssrf-cloud-metadata" in ctx)
 
+    # ---- prompt recall holds shared and personal graphs to the same match threshold
+    kb("--graph", "srv/web", "add", "weak-match", "--title", "Unrelated", "--summary", "Mentions a zebra once.")
+    ctx, _ = hook("UserPromptSubmit", prompt="paint the zebra banner")
+    ck("a weak shared match is not injected", ctx == "")
+    code, out = kb("--graph", "default,srv/web", "get", "--peek", "new-trick")
+    ck("a bare slug is looked up in every graph named", "Better." in out)
+
+    # ---- a revoked member's cached rules go with their access
+    def api(path, body):
+        r = urllib.request.Request(f"http://127.0.0.1:{port}/api/{path}", data=json.dumps(body).encode(),
+                                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return json.load(resp)
+
+    bob = api("members?graph=web", {"user": "bob", "role": "reader"})["token"]
+    with open(os.path.join(cdir, "one-for-all-servers.json"), "w") as fh:
+        json.dump({s: {"url": f"http://127.0.0.1:{port}"} for s in ("srv", "bobs")}, fh)
+    with open(os.open(os.path.join(cdir, "one-for-all-tokens", "bobs"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as fh:
+        fh.write(bob)
+    BOBS = os.path.join(HOME, "work", "bobs")
+    os.makedirs(os.path.join(BOBS, ".claude"))
+    with open(os.path.join(BOBS, ".claude", "one-for-all.json"), "w") as fh:
+        json.dump({"graphs": ["bobs/web"]}, fh)
+    ck("a member gets the shared rule", "Always confirm scope first." in hook("SessionStart", cwd=BOBS)[0])
+    subprocess.run([BIN, "revoke", "--data", DATA, "bob"], capture_output=True)
+    ck("a revoked member does not", "Always confirm scope first." not in hook("SessionStart", cwd=BOBS)[0])
+
+    # ---- the cache is a fallback: failing to write it must not cost the rules just fetched
+    cache = os.path.join(cdir, "one-for-all-cache")
+    os.rename(cache, cache + ".bak"); open(cache, "w").close()
+    ck("rules survive an unwritable cache", "Always confirm scope first." in hook("SessionStart")[0])
+    os.remove(cache); os.rename(cache + ".bak", cache)
+
+    # ---- publish is all or nothing
+    kb("new", "big")
+    big = os.path.join(HOME, ".claude", "knowledge-graphs", "big", "nodes", "huge.md")
+    with open(big, "w") as fh:
+        fh.write("---\nid: huge\n---\n\n" + "x" * (9 << 20))
+    code, out = kb("publish", "big", "srv/big")
+    ck("a graph too large to publish is refused", code == 1)
+    ck("a failed publish leaves no empty shared graph behind", "srv/big" not in kb("graphs")[1])
+
     # ---- server gone: writes fail loudly, rules come from the labelled cache, fast
     proc.kill(); proc.wait()
     code, out = kb("--graph", "srv/web", "add", "offline-note", "--summary", "x")
     ck("offline write fails loudly, nothing queued", code == 1 and "unreachable" in out and "nothing was saved" in out)
+    code, out = kb("export", "srv/web", "webcopy2")
+    ck("a failed export leaves no empty graph behind", code == 1 and "unreachable" in out
+       and not os.path.exists(os.path.join(HOME, ".claude", "knowledge-graphs", "webcopy2")))
     ctx, took = hook("SessionStart", source="startup")
     ck("offline rules come from the cache, marked", "Always confirm scope first." in ctx and "cached" in ctx)
     ck("offline hook stays fast", took < 3)
+    import http.server, threading
+    class Busy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(429); self.send_header("Content-Length", "0"); self.end_headers()
+        def log_message(self, *a):
+            pass
+    busy = http.server.HTTPServer(("127.0.0.1", port), Busy)
+    threading.Thread(target=busy.serve_forever, daemon=True).start()
+    ck("a busy server is not a refusal: cached rules stay", "Always confirm scope first." in hook("SessionStart")[0])
+    busy.shutdown(); busy.server_close()
+    ck("a revoked member gets nothing offline either", "Always confirm scope first." not in hook("SessionStart", cwd=BOBS)[0])
+    p = os.path.join(cdir, "one-for-all-cache", "srv__web.json")
+    d = json.load(open(p)); d["at"] -= 8 * 86400; json.dump(d, open(p, "w"))
+    ck("a cache older than a week is not used", "Always confirm scope first." not in hook("SessionStart")[0])
     ctx, took = hook("UserPromptSubmit", prompt="ssrf cloud metadata again please")
     ck("offline prompt hook is silent", ctx == "" and took < 3)
 finally:

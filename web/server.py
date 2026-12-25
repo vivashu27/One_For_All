@@ -29,13 +29,9 @@ from urllib.parse import urlparse, parse_qs
 
 # Set by main()
 KB_DIR = ""        # graph selected at launch; the UI can switch per request
-WRITE_LOCK = threading.RLock()   # serialises read-modify-write so edits cannot be lost
-# shortcut: this lock is per-process only, so a kb.py run firing at the same instant as a
-# web edit can still last-writer-win on one counter; upgrade to an on-disk lock file if the
-# CLI and the web UI end up being used together routinely.
+WRITE_LOCK = threading.RLock()   # one write request at a time here; kb.graph_lock covers other processes
 import kb as kblib   # always beside this file; owns node files, the parser and graph paths
-from kb import (parse_frontmatter, update_frontmatter, nodes_dir, node_path,
-                read_text, write_text, SLUG_RE)
+from kb import parse_frontmatter, nodes_dir, node_path, read_text, write_text, SLUG_RE
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TOKEN = ""
 
@@ -82,8 +78,8 @@ def graph_name_for(kb):
     return os.path.basename(kb.rstrip("/")) or "default"
 
 
-def regenerate_index(kb):
-    kblib.reindex(kb, graph_name_for(kb))
+def graph_at(kb):
+    return kblib.PersonalGraph(graph_name_for(kb), kb, via="web")
 
 
 # a node slug, or a type hub: types are free-form frontmatter and hub keys are never used as paths
@@ -126,11 +122,12 @@ def clean_layout(positions):
 def merge_layout(kb, positions):
     """Merge cleaned positions into layout.json, so a save only touches the ids it sends (two tabs
     don't wipe each other), and drop ids whose node file is gone. Returns the stored count."""
-    merged = {k: v for k, v in {**read_layout(kb), **positions}.items()
-              if k.startswith("__hub__") or os.path.isfile(node_path(kb, k))}
-    if len(merged) > MAX_LAYOUT:
-        raise ValueError("layout has too many positions")
-    write_text(os.path.join(kb, "layout.json"), json.dumps({"positions": merged}))
+    with kblib.graph_lock(kb):
+        merged = {k: v for k, v in {**read_layout(kb), **positions}.items()
+                  if k.startswith("__hub__") or os.path.isfile(node_path(kb, k))}
+        if len(merged) > MAX_LAYOUT:
+            raise ValueError("layout has too many positions")
+        write_text(os.path.join(kb, "layout.json"), json.dumps({"positions": merged}))
     return len(merged)
 
 
@@ -283,7 +280,8 @@ class Handler(BaseHTTPRequestHandler):
                 if raw is None:
                     return self._json({"error": "not found"}, 404)
                 meta, body = parse_frontmatter(raw)
-                return self._json({"slug": m.group(1), "meta": meta, "body": body, "raw": raw})
+                return self._json({"slug": m.group(1), "meta": meta, "body": body, "raw": raw,
+                                   "version": kblib.version_of(raw)})
             return self._json({"error": "unknown endpoint"}, 404)
         # static
         return self._static(path)
@@ -318,23 +316,19 @@ class Handler(BaseHTTPRequestHandler):
             if not (phase is None or isinstance(phase, list)) or not isinstance(tags, list):
                 return self._json({"error": "tags and phase must be lists"}, 400)
             try:   # ValueError (bad slug/type/phase) → 400 in do_POST
-                kblib.create_node(kb, slug, d.get("title") or slug, d.get("type") or "technique", tags,
-                                  d.get("summary") or "", phase, d.get("rule") or "")
+                graph_at(kb).add(slug, kblib.render_node(slug, d.get("title") or slug, d.get("type") or "technique",
+                                                         tags, d.get("summary") or "", phase, d.get("rule") or ""))
             except FileExistsError:
                 return self._json({"error": "node already exists"}, 409)
-            regenerate_index(kb)
             return self._json({"ok": True, "slug": slug})
         m = re.match(r"^/api/node/([^/]+)/enabled$", path)
         if m:
-            try:
-                p = node_path(kb, m.group(1))
-            except ValueError:
-                return self._json({"error": "invalid slug"}, 400)
-            if not os.path.exists(p):
-                return self._json({"error": "not found"}, 404)
             enabled = bool(self._body_json().get("enabled", True))
-            kblib.set_meta(p, {"enabled": "true" if enabled else "false", "updated": today()})
-            regenerate_index(kb)
+            try:   # ValueError (bad slug) → 400 in do_POST
+                graph_at(kb).mark(m.group(1), "enable" if enabled else "disable",
+                                  {"enabled": "true" if enabled else "false", "updated": today()})
+            except FileNotFoundError:
+                return self._json({"error": "not found"}, 404)
             return self._json({"ok": True, "slug": m.group(1), "enabled": enabled})
         if path == "/api/graph/new":
             name = (query.get("to", [""])[0] or "").strip()
@@ -355,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": msg}, 400)
             return self._json({"ok": True, "renamed": old, "to": new, "message": msg})
         if path == "/api/reindex":
-            regenerate_index(kb)
+            graph_at(kb).reindex()
             return self._json({"ok": True})
         if path == "/api/import":
             d = self._body_json()
@@ -364,24 +358,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "'nodes' must be a list"}, 400)
             # validate before writing any node, so a bad layout can't leave a half-done import
             layout = clean_layout(d["layout"]) if "layout" in d else None
-            written, skipped = [], []
-            for item in nodes:
-                if not isinstance(item, dict):
-                    skipped.append("(not an object)")
-                    continue
-                slug = (item.get("slug") or "").strip().lower()
-                raw = item.get("raw", "")
-                if not SLUG_RE.match(slug) or not raw.strip().startswith("---"):
-                    skipped.append(slug or "(blank)")
-                    continue
-                try:
-                    write_text(node_path(kb, slug), raw)
-                    written.append(slug)
-                except ValueError:
-                    skipped.append(slug)
+            written, skipped = graph_at(kb).import_nodes(nodes)
             if layout:
                 merge_layout(kb, layout)
-            regenerate_index(kb)
             return self._json({"ok": True, "written": written, "skipped": skipped})
         return self._json({"error": "unknown endpoint"}, 404)
 
@@ -409,21 +388,13 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return self._json({"error": "unknown endpoint"}, 404)
         slug = m.group(1)
-        try:
-            p = node_path(kb, slug)
-        except ValueError:
-            return self._json({"error": "invalid slug"}, 400)
         d = self._body_json()
-        raw = d.get("raw", "")
-        if not raw.strip().startswith("---"):
-            return self._json({"error": "content must start with a --- frontmatter block"}, 400)
-        meta, _ = parse_frontmatter(raw)
-        if meta.get("id") and meta.get("id") != slug:
-            return self._json({"error": f"frontmatter id '{meta.get('id')}' must equal slug '{slug}'"}, 400)
-        # bump updated: to today — frontmatter-scoped, inserts the key if missing
-        raw = update_frontmatter(raw, {"updated": today()})
-        write_text(p, raw)
-        regenerate_index(kb)
+        try:   # ValueError (bad slug or content) → 400 in do_PUT
+            graph_at(kb).edit(slug, d.get("raw"), d.get("version"))
+        except FileNotFoundError:
+            return self._json({"error": f"{slug} was deleted since you loaded it"}, 404)
+        except kblib.Stale as e:
+            return self._json({"error": str(e), "raw": e.raw, "version": kblib.version_of(e.raw)}, 409)
         return self._json({"ok": True, "slug": slug})
 
     def do_DELETE(self):
@@ -462,14 +433,10 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/node/([^/]+)$", path)
         if not m:
             return self._json({"error": "unknown endpoint"}, 404)
-        try:
-            p = node_path(kb, m.group(1))
-        except ValueError:
-            return self._json({"error": "invalid slug"}, 400)
-        if not os.path.exists(p):
+        try:   # ValueError (bad slug) → 400 in do_DELETE
+            graph_at(kb).delete(m.group(1))
+        except FileNotFoundError:
             return self._json({"error": "not found"}, 404)
-        os.remove(p)
-        regenerate_index(kb)
         return self._json({"ok": True})
 
 

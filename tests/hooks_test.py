@@ -1,5 +1,5 @@
 """End-to-end: run hooks/prime.py with hook JSON on stdin, check the JSON it prints."""
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = tempfile.mkdtemp(prefix="kbhooks-")
 KB = os.path.join(HOME, "kb")
@@ -68,6 +68,26 @@ try:
     ck("prompt recall skips already-shown slugs",
        "oauth-account-takeover" not in hook("UserPromptSubmit", prompt="oauth sso again"))
     ck("low-match prompt injects nothing", hook("UserPromptSubmit", session="s2", prompt="fix the css") == "")
+
+    # ---- a named personal graph: what the hook prints must work when pasted into kb.py
+    W3 = os.path.join(HOME, "work", "web3proj")
+    os.makedirs(os.path.join(W3, ".claude"))
+    with open(os.path.join(W3, ".claude", "one-for-all.json"), "w") as fh:
+        json.dump({"graphs": ["web3"]}, fh)
+    default_kb, KB = KB, os.path.join(HOME, ".claude", "knowledge-graphs", "web3")
+    node("reentrancy-guard", {"type": "technique", "phase": "[scope]", "tags": "[solidity, reentrancy]"}, "CEI ordering.")
+    node("audit-first", {"type": "lesson", "phase": "[scope]", "rule": "Read the audit first."})
+    KB = default_kb
+    s = hook("SessionStart", cwd=W3, session="w1", source="startup")
+    ck("pointers name a personal graph that isn't the default", "- web3:reentrancy-guard" in s)
+    ck("rules name it too", "(web3:audit-first) Read the audit first." in s)
+    ck("a pointer already shown is not recalled again",
+       hook("UserPromptSubmit", cwd=W3, session="w1", prompt="solidity reentrancy guard") == "")
+    u = hook("UserPromptSubmit", cwd=W3, session="w2", prompt="solidity reentrancy guard")
+    ref = re.search(r"^- (\S+)", u, re.M)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "web", "kb.py"), "get", "--peek", ref.group(1) if ref else "?"],
+                       capture_output=True, text=True, env=ENV)
+    ck("the recalled ref loads with a plain kb.py get", "CEI ordering." in r.stdout)
 
     outs = [hook("PostToolUse", session="n1", tool_name="Bash") for _ in range(8)]
     ck("nudge fires once on the 8th inline call", all(o == "" for o in outs[:7]) and "delegat" in outs[7].lower())

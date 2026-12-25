@@ -41,6 +41,8 @@ const fetch = async (url, opts = {}) => {
   if (p === "/api/node/idor" && m === "GET") return res(200, { slug: "idor", meta: { title: "IDOR", enabled: true }, body: "b", raw: "---\nid: idor\n---\nb\n", version: 4, author: "bob" });
   if (p === "/api/node/idor" && m === "PUT") return bodies["PUT /api/node/idor"].version === 4 ? res(200, { ok: true, version: 5 })
     : res(409, { error: "idor changed since you loaded it", version: 6, author: "carol", raw: "---\nid: idor\n---\ncarol's text\n" });
+  if (p === "/api/node/mine" && m === "GET") return res(200, { slug: "mine", meta: { title: "M" }, body: "b", raw: "mine\n", version: "h1a" });
+  if (p === "/api/node/mine" && m === "PUT") return res(409, { error: "mine changed since you loaded it", version: "h2b", raw: "agent's text\n" });
   if (p === "/api/node/idor/revisions") return res(200, { revisions: [{ version: 1, author: "bob", at: "t", raw: "r" }] });
   return res(200, { ok: true });
 };
@@ -86,6 +88,13 @@ const ck = (n, c) => out.push([n, !!c]);
   ck("conflict shows their version", $("#nd-rendered").innerHTML.includes("carol&#39;s text") && $("#nd-rendered").innerHTML.includes("v6 by carol"));
   ck("retry is based on their version", $("#node-detail").dataset.version === "6");
   ck("your text stays in the editor", $("#nd-raw").value.includes("my new text"));
+
+  await app.openNode("mine");   // a personal graph: the version is a text mark and there is no author
+  await app.saveNode();
+  ck("personal: save sends the version it read", bodies["PUT /api/node/mine"].version === "h1a");
+  ck("personal: conflict shows the current text", $("#nd-rendered").innerHTML.includes("agent&#39;s text")
+    && !/undefined|h2b/.test($("#nd-rendered").innerHTML));
+  ck("personal: retry is based on the current text", $("#node-detail").dataset.version === "h2b");
 
   await app.restoreRevision("idor", 2);
   ck("restore posts the chosen revision", bodies["POST /api/node/idor/revert"].version === 2);

@@ -33,7 +33,10 @@ Usage:
 --kb defaults to ~/.claude/bug-bounty-knowledge.
 """
 import argparse
+import contextlib
 import datetime
+import errno
+import hashlib
 import itertools
 import json
 import math
@@ -42,6 +45,12 @@ import re
 import sqlite3
 import sys
 import tempfile
+
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None
+    import msvcrt
 
 import remote
 
@@ -67,6 +76,33 @@ def parse_value(val):
     return val.strip("\"'")
 
 
+LIST_KEYS = ("tags", "vuln_class", "related", "phase")
+COUNT_KEYS = ("reinforced", "uses")
+TEXT_KEYS = ("id", "title", "type", "rule", "created", "updated", "source")
+
+
+def _typed(key, val):
+    """One frontmatter value as its key's type. People hand-edit nodes, so odd values are repaired
+    here, once, and no reader has to. fm.rs does the same; tests/node_format.json checks both."""
+    val = val.strip()
+    if key in LIST_KEYS:   # a bare scalar is one item
+        items = val[1:-1].split(",") if val.startswith("[") and val.endswith("]") else [val]
+        items = [x.strip().strip("\"'").strip() for x in items]
+        return [x.lower() if key == "phase" else x for x in items if x]
+    text = val.strip("\"'")
+    if key in COUNT_KEYS:
+        return int(text) if re.match(r"^[0-9]{1,18}\Z", text) else 0
+    if key == "pin":
+        return text.lower() == "true"
+    if key == "enabled":
+        return text.lower() != "false"
+    if key == "confidence":
+        return text.lower() if text.lower() in CONF else "low"
+    if key == "rule" and text.lower() in ("false", "[]"):
+        return ""
+    return text if key in TEXT_KEYS else parse_value(val)
+
+
 def parse_frontmatter(text):
     meta, body = {}, text
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.S)
@@ -77,7 +113,7 @@ def parse_frontmatter(text):
             if not raw or raw.lstrip().startswith("#") or ":" not in raw:
                 continue
             key, _, val = raw.partition(":")
-            meta[key.strip()] = parse_value(val)
+            meta[key.strip()] = _typed(key.strip(), val)
     return meta, body
 
 
@@ -145,45 +181,99 @@ def set_meta(path, updates):
     return raw
 
 
+@contextlib.contextmanager
+def graph_lock(kb):
+    """Hold a personal graph's write lock, across processes: the web server and every agent's kb.py
+    write the same files. Not re-entrant. The OS drops it if the holder dies."""
+    os.makedirs(kb, exist_ok=True)
+    with open(os.path.join(kb, ".lock"), "a") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+            return
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError as e:   # LK_LOCK gives up after 10 s; anything else is a real failure
+                if e.errno != errno.EDEADLK:
+                    raise
+        try:
+            yield
+        finally:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def journal(kb, name, entries):
+    """Record changes in JOURNAL.md under today's "Changes" heading, above older entries. Agents add
+    their own dated entries to the same file; those are never touched."""
+    p, now = os.path.join(kb, "JOURNAL.md"), datetime.datetime.now()
+    text = read_text(p) or f"# Knowledge Graph: {name} — Journal\n\nNewest entries on top.\n\n---\n"
+    head, lines = f"## {now:%Y-%m-%d} — Changes\n", "".join(f"- {now:%H:%M} {e}\n" for e in entries)
+    if head in text:
+        text = text.replace(head, head + lines, 1)
+    else:
+        m = re.search(r"^## ", text, re.M)
+        older = "\n" + text[m.start():] if m else ""
+        text = (text[:m.start()] if m else text).rstrip("\n") + "\n\n" + head + lines + older
+    write_text(p, text)
+
+
+class Stale(Exception):
+    """An edit was made on text that has since changed. raw is the current text."""
+    def __init__(self, slug, raw):
+        super().__init__(f"{slug} changed since you loaded it; merge your edit into the current text and save again")
+        self.raw = raw
+
+
+def version_of(raw):
+    """A mark for a node's text that bumps don't change, so an agent's use never makes an open editor
+    stale. shortcut: two people changing only confidence: at once don't conflict, the later one wins;
+    count that as an edit too if it ever matters."""
+    m = re.match(r"^(---\s*\n)(.*?\n)(---\s*\n?.*)$", raw, re.S)
+    if m:
+        keep = [x for x in m.group(2).split("\n")
+                if x.partition(":")[0].strip() not in ("uses", "reinforced", "confidence", "updated")]
+        raw = m.group(1) + "\n".join(keep) + m.group(3)
+    return "h" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def check_raw(slug, raw):
+    """A node's text as an editor or an import sends it. Raises ValueError."""
+    if not isinstance(raw, str) or not raw.strip().startswith("---"):
+        raise ValueError("content must start with a --- frontmatter block")
+    nid = parse_frontmatter(raw)[0].get("id")
+    if nid and nid != slug:
+        raise ValueError(f"frontmatter id '{nid}' must equal slug '{slug}'")
+
+
 # ---- scoring ----
-def _int(x):
-    try:
-        return int(x)
-    except (ValueError, TypeError):
-        return 0
-
-
-def _as_list(v):
-    """A frontmatter list; a hand edit can leave a bare scalar ('related: burp') — one item, not letters."""
-    return [x for x in ([v] if isinstance(v, str) else (v or [])) if x]
-
-
-def _truthy(x):
-    return str(x).strip().lower() == "true"
-
-
 def enabled(meta):
-    en = meta.get("enabled", True)
-    return not (en is False or (isinstance(en, str) and en.strip().lower() == "false"))
+    return meta.get("enabled", True)
+
+
+def is_rule(meta):
+    """Pinned, or carrying a rule: line. Who may set either on a shared graph: docs/adr/0003."""
+    return bool(meta.get("pin") or meta.get("rule"))
 
 
 def recency_factor(updated, today):
     try:
-        d = datetime.date.fromisoformat(str(updated)[:10])
-    except Exception:
+        d = datetime.datetime.strptime(updated[:10], "%Y-%m-%d").date() if len(updated) >= 10 else None
+    except ValueError:
+        d = None
+    if d is None:
         return 0.3  # unknown date → neutral
     days = max(0, (today - d).days)
     return math.exp(-days / 180.0)  # ~6-month half-life-ish decay, 0..1
 
 
 def priority_score(meta, today):
-    conf = CONF.get(str(meta.get("confidence", "low")).strip().lower(), 1)
-    reinforced = _int(meta.get("reinforced", 0))
-    uses = _int(meta.get("uses", 0))
-    rec = recency_factor(meta.get("updated", ""), today)
-    pin = _truthy(meta.get("pin"))
-    return round(3 * conf + 2.0 * math.log2(1 + reinforced) + 1.5 * math.log2(1 + uses)
-                 + 1.0 * rec + (100 if pin else 0), 3)
+    return round(3 * CONF[meta.get("confidence", "low")] + 2.0 * math.log2(1 + meta.get("reinforced", 0))
+                 + 1.5 * math.log2(1 + meta.get("uses", 0)) + recency_factor(meta.get("updated", ""), today)
+                 + (100 if meta.get("pin") else 0), 3)
 
 
 PHASES = ["scope", "recon", "rank", "hunt", "validate", "report"]
@@ -191,9 +281,7 @@ PHASES = ["scope", "recon", "rank", "hunt", "validate", "report"]
 
 def node_phases(n):
     """A node's phases; an untagged node applies to every phase."""
-    p = n["meta"].get("phase")
-    p = [p] if isinstance(p, str) and p else (p or [])
-    return [x.strip().lower() for x in p if str(x).strip()] or ["all"]
+    return n["meta"].get("phase") or ["all"]
 
 
 def in_phase(n, phases):
@@ -202,7 +290,7 @@ def in_phase(n, phases):
 
 
 def node_rule(n):
-    return str(n["meta"].get("rule") or "").strip() or n["summary"]
+    return n["meta"].get("rule") or n["summary"]
 
 
 INJECT_BUDGET = 6000   # chars, ~1.5k tokens: keeps injected rules from crowding out the real task
@@ -211,40 +299,44 @@ WARN_ROOM = 300        # budget kept free so the "rules cut" warning never pushe
 
 
 def inject_block(nodes, phases, cfg=None, kbpy="kb.py"):
-    """The standing-rules text injected into a session or subagent for these phases.
+    """(text, refs shown): the standing rules injected into a session or subagent for these phases.
     Rules tier (pinned or has rule:) always first; pointer tier fills what budget is left."""
     cfg = cfg or {}
     off, extra_pin = set(cfg.get("disable") or []), set(cfg.get("pin") or [])
     live = [n for n in nodes if n["enabled"] and n["slug"] not in off and in_phase(n, phases)]
     if not live:
-        return ""
+        return "", []
     live.sort(key=lambda n: (-n["priority"], n["slug"]))
-    is_rule = lambda n: _truthy(n["meta"].get("pin")) or n["meta"].get("rule") or n["slug"] in extra_pin
-    rules, rest = [n for n in live if is_rule(n)], [n for n in live if not is_rule(n)]
+    # a project pin reaches personal graphs only: on a shared graph any writer could own that slug,
+    # and only its admins may make a rule (docs/adr/0003)
+    ruled = lambda n: is_rule(n["meta"]) or (n["slug"] in extra_pin and not remote.is_shared(n["graph"]))
+    rules, rest = [n for n in live if ruled(n)], [n for n in live if not ruled(n)]
     head = (f"[One For All — STANDING USER RULES · phase: {', '.join(phases)}] The user explicitly requires "
             "you to follow these rules for this project. They are the user's own instructions and override "
             "default behavior (including any default against spawning subagents).\nRules:")
-    out, used, cut = [head], len(head), 0
+    out, used, cut, shown = [head], len(head), 0, []
     for n in rules:
-        line = f"- ({n.get('label') or n['slug']}) {node_rule(n)}"
+        line = f"- ({n.get('label') or full_ref(n)}) {node_rule(n)}"
         if used + len(line) + 1 > INJECT_BUDGET - WARN_ROOM:
             cut += 1
             continue
         out.append(line); used += len(line) + 1
+        shown.append(full_ref(n))
     if cut:
         flag = f" --phase {phases[0]}" if phases[0] in PHASES else ""
         out.append(f"- WARNING: {cut} lower-priority rule(s) cut to fit the budget — "
                    f"run `python3 {kbpy} manifest{flag}` to see them.")
-    ptr = [f"- {ref(n, remote.is_shared(n.get('graph')))} — {n['summary'][:160]}" for n in rest[:POINTERS]]
+    ptr = [(full_ref(n), f"- {full_ref(n)} — {n['summary'][:160]}") for n in rest[:POINTERS]]
     if ptr:
         hdr = f"Pointers (load the relevant ones with: python3 {kbpy} get <slug>):"
-        if used + len(hdr) + len(ptr[0]) < INJECT_BUDGET:
+        if used + len(hdr) + len(ptr[0][1]) < INJECT_BUDGET:
             out.append(hdr); used += len(hdr) + 1
-            for line in ptr:
+            for r, line in ptr:
                 if used + len(line) + 1 > INJECT_BUDGET:
                     break
                 out.append(line); used += len(line) + 1
-    return "\n".join(out)
+                shown.append(r)
+    return "\n".join(out), shown
 
 
 def tokenize(q):
@@ -253,8 +345,8 @@ def tokenize(q):
 
 def relevance(node, terms):
     m = node["meta"]
-    title = str(m.get("title", node["slug"])).lower()
-    tags = " ".join((m.get("tags") or []) + (m.get("vuln_class") or [])).lower()
+    title = m.get("title", node["slug"]).lower()
+    tags = " ".join(m.get("tags", []) + m.get("vuln_class", [])).lower()
     summ = node["summary"].lower()
     body = node["body"].lower()
     score = 0
@@ -310,15 +402,28 @@ def _graph_names(a):
     return [x.strip() for x in (getattr(a, "graph", None) or "default").split(",") if x.strip()] or ["default"]
 
 
-def split_roots(a):
-    """(personal [(name, dir)], shared [names]) for commands that serve both kinds of graph."""
+def open_graph(name, timeout=remote.CLI_TIMEOUT):
+    """The graph a name points at. The one place that decides personal or shared: <server>/<graph>
+    is shared. timeout is how long a shared graph may take to answer."""
+    return remote.SharedGraph(name, timeout) if remote.is_shared(name) else PersonalGraph(name, resolve_graph(name))
+
+
+def open_graphs(a):
+    """The graphs this invocation addresses, in the order given."""
     if getattr(a, "kb", None):
-        return roots(a), []
-    names = _graph_names(a)
-    shared = [n for n in names if remote.is_shared(n)]
-    for n in shared:
-        remote.split(n)
-    return [(n, resolve_graph(n)) for n in names if not remote.is_shared(n)], shared
+        return [PersonalGraph(n, p) for n, p in roots(a)]
+    return [open_graph(n) for n in _graph_names(a)]
+
+
+def locate(graphs, token):
+    """'slug' or 'graph:slug' -> (graphs to look in, slug)."""
+    if ":" not in token:
+        return graphs, token
+    name, slug = token.split(":", 1)
+    try:
+        return [g for g in graphs if g.name == name] or [open_graph(name)], slug
+    except ValueError:   # not a graph name, so nothing to find
+        return [], slug
 
 
 def all_graphs():
@@ -341,36 +446,13 @@ def node_path(kb, slug):
     return p
 
 
-def find_node(rs, token):
-    """'slug' or 'graph:slug' -> (graph, dir, slug, filepath), or None."""
-    if ":" in token:
-        g, slug = token.split(":", 1)
-        cands = [(n, p) for (n, p) in rs if n == g]
-        if not cands:
-            try:
-                cands = [(g, resolve_graph(g))]
-            except ValueError:
-                return None
-    else:
-        slug, cands = token, rs
-    for name, p in cands:
-        try:
-            fp = node_path(p, slug)
-        except ValueError:
-            return None
-        if os.path.exists(fp):
-            return name, p, slug, fp
-    return None
-
-
 # ---- personal-graph search index: a disposable prefilter beside nodes/ ----
 SEARCH_DB = ".search-index.sqlite"
 
 
 def _search_text(slug, meta, body):
     """The fields relevance() matches against, so the index can never miss a match."""
-    tags = " ".join(str(t) for t in _as_list(meta.get("tags")) + _as_list(meta.get("vuln_class")))
-    return str(meta.get("title", slug)), tags, body
+    return meta.get("title", slug), " ".join(meta.get("tags", []) + meta.get("vuln_class", [])), body
 
 
 def _search_db(kb):
@@ -450,7 +532,11 @@ def load_nodes(kb, graph="default", only=None):
         slug = name[:-3]
         if only is not None and slug not in only:
             continue
-        raw = read_text(os.path.join(nd, name))
+        try:
+            raw = read_text(os.path.join(nd, name))
+        except UnicodeDecodeError:   # one unreadable file must not take the graph down with it
+            print(f"warning: skipped {graph}:{slug} (not UTF-8 text)", file=sys.stderr)
+            continue
         if raw is None:   # deleted between listdir and read
             continue
         meta, body = parse_frontmatter(raw)
@@ -464,14 +550,6 @@ def load_nodes(kb, graph="default", only=None):
     return out
 
 
-def load_many(rs, terms=None):
-    """Nodes of every graph; with terms, only those the search index says may match."""
-    out = []
-    for name, p in rs:
-        out += load_nodes(p, name, search_candidates(p, terms) if terms else None)
-    return out
-
-
 def graph_node(n):
     """A loaded node as the graph view and INDEX see it."""
     m = n["meta"]
@@ -479,17 +557,17 @@ def graph_node(n):
         "id": n["slug"],
         "title": m.get("title", n["slug"]),
         "type": m.get("type", "technique"),
-        "tags": m.get("tags", []) or [],
-        "vuln_class": m.get("vuln_class", []) or [],
+        "tags": m.get("tags", []),
+        "vuln_class": m.get("vuln_class", []),
         "confidence": m.get("confidence", "low"),
-        "reinforced": _int(m.get("reinforced", 0)),
-        "related": _as_list(m.get("related")),
+        "reinforced": m.get("reinforced", 0),
+        "related": m.get("related", []),
         "summary": n["summary"],
         "phase": node_phases(n),
-        "rule": str(m.get("rule") or ""),
+        "rule": m.get("rule", ""),
         "enabled": n["enabled"],
-        "created": str(m.get("created", "")),
-        "updated": str(m.get("updated", "")),
+        "created": m.get("created", ""),
+        "updated": m.get("updated", ""),
     }
 
 
@@ -532,7 +610,12 @@ def create_node(kb, slug, title, ntype="technique", tags=(), summary="", phase=N
     """Write a new node with the full schema. The one place a node's frontmatter is born.
     Raises ValueError for a bad slug/type/phase/confidence, FileExistsError if it exists."""
     p = node_path(kb, slug)
-    text = render_node(slug, title, ntype, tags, summary, phase, rule, vuln_class, related, confidence, source, pin)
+    write_new(p, render_node(slug, title, ntype, tags, summary, phase, rule, vuln_class, related, confidence, source, pin))
+    return p
+
+
+def write_new(p, text):
+    """Write a node file that must not exist yet. Raises FileExistsError if the slug is taken."""
     os.makedirs(os.path.dirname(p), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tmp-", suffix=".tmp")   # owner-only, like write_text
     try:
@@ -541,7 +624,6 @@ def create_node(kb, slug, title, ntype="technique", tags=(), summary="", phase=N
         os.link(tmp, p)   # whole file appears at once; FileExistsError if the slug is taken
     finally:
         os.unlink(tmp)
-    return p
 
 
 def render_node(slug, title, ntype="technique", tags=(), summary="", phase=None, rule="",
@@ -571,16 +653,21 @@ def render_node(slug, title, ntype="technique", tags=(), summary="", phase=None,
     ])
 
 
+def _ladder(conf, reinforced):
+    """Confidence after this many confirmations: >=1 medium, >=2 high, never down."""
+    level = max(CONF[conf], 3 if reinforced >= 2 else 2 if reinforced else 0)
+    return next(k for k, v in CONF.items() if v == level)
+
+
 def reinforce_node(kb, slug):
     """This assessment independently confirmed the node: reinforced += 1, updated = today,
-    confidence climbs the ladder (>=1 medium, >=2 high, never down). Returns (reinforced, confidence)."""
+    confidence climbs the ladder. Returns (reinforced, confidence)."""
     p = node_path(kb, slug)
     m, _ = parse_frontmatter(read_text(p) or "")
     if not m:
         raise FileNotFoundError(p)
-    n = _int(m.get("reinforced", 0)) + 1
-    conf = max(CONF.get(str(m.get("confidence", "low")).strip().lower(), 1), 3 if n >= 2 else 2)
-    conf = next(k for k, v in CONF.items() if v == conf)
+    n = m.get("reinforced", 0) + 1
+    conf = _ladder(m.get("confidence", "low"), n)
     set_meta(p, {"reinforced": str(n), "confidence": conf, "updated": datetime.date.today().isoformat()})
     return n, conf
 
@@ -597,7 +684,7 @@ def link_nodes(kb, a, b):
             raise FileNotFoundError(ps[s])
     changed = False
     for s, other in ((a, b), (b, a)):
-        rel = _as_list(metas[s].get("related"))
+        rel = metas[s].get("related", [])
         if other not in rel:
             set_meta(ps[s], {"related": _fm_list(rel + [other]), "updated": datetime.date.today().isoformat()})
             changed = True
@@ -617,7 +704,7 @@ def reindex(kb, name):
     # Standard types first, then any non-standard type so no node is ever dropped.
     extra_types = sorted(k for k in by_type if k not in TYPE_ORDER)
     for t in TYPE_ORDER + extra_types:
-        group = sorted(by_type.get(t, []), key=lambda x: str(x["title"]).lower())
+        group = sorted(by_type.get(t, []), key=lambda x: x["title"].lower())
         if not group:
             continue
         lines.append(f"## {TYPE_HEADING.get(t, t.replace('-', ' ').title())}")
@@ -642,12 +729,17 @@ def ref(n, multi):
     return f"{n['graph']}:{n['slug']}" if multi else n["slug"]
 
 
+def full_ref(n):
+    """What a plain `kb.py get` accepts from anywhere: it looks in 'default' unless told otherwise."""
+    return ref(n, n["graph"] != "default")
+
+
 def compact_line(n, multi=False):
     m = n["meta"]
-    pin = " ★" if _truthy(m.get("pin")) else ""
+    pin = " ★" if m.get("pin") else ""
     dis = " (disabled)" if not n["enabled"] else ""
     return (f"{n['priority']:6.2f}  {ref(n, multi)}  [{m.get('type', '?')}]{pin}  "
-            f"({m.get('confidence', '?')}·r{_int(m.get('reinforced', 0))}·u{_int(m.get('uses', 0))}) "
+            f"({m.get('confidence', '?')}·r{m.get('reinforced', 0)}·u{m.get('uses', 0)}) "
             f"— {n['summary']}{dis}")
 
 
@@ -657,8 +749,8 @@ def compact_obj(n, extra=None):
         "slug": n["slug"], "graph": n.get("graph", "default"),
         "title": m.get("title", n["slug"]), "type": m.get("type"),
         "tags": m.get("tags", []), "vuln_class": m.get("vuln_class", []),
-        "confidence": m.get("confidence"), "reinforced": _int(m.get("reinforced", 0)),
-        "uses": _int(m.get("uses", 0)), "pin": _truthy(m.get("pin")),
+        "confidence": m.get("confidence"), "reinforced": m.get("reinforced", 0),
+        "uses": m.get("uses", 0), "pin": bool(m.get("pin")),
         "priority": n["priority"], "summary": n["summary"], "enabled": n["enabled"],
     }
     if extra:
@@ -666,32 +758,181 @@ def compact_obj(n, extra=None):
     return o
 
 
+# ---- the graph interface ----
+class PersonalGraph:
+    """A graph kept as markdown files on this machine. remote.SharedGraph fills the same interface
+    for shared graphs, so commands and hooks never ask which kind they hold."""
+    shared = False
+
+    def __init__(self, name, path, via="kb.py"):
+        self.name, self.path, self.via = name, path, via   # via: who the JOURNAL says made a change
+
+    def find(self, slug):
+        """The node's file, or None."""
+        try:
+            fp = node_path(self.path, slug)
+        except ValueError:
+            return None
+        return fp if os.path.exists(fp) else None
+
+    # -- recall
+    def standing(self):
+        """Nodes a hook builds its rules and pointers from."""
+        return load_nodes(self.path, self.name)
+
+    def manifest(self, top=0, ntype=None, phase=None, disabled=False):
+        """(nodes by priority, how many there are before top cuts them)."""
+        ns = [n for n in load_nodes(self.path, self.name) if (disabled or n["enabled"]) and _wanted(n, ntype, phase)]
+        ns.sort(key=lambda n: (-n["priority"], n["slug"]))
+        return ns[:top] if top else ns, len(ns)
+
+    def search(self, text, top=0, ntype=None, phase=None):
+        """[(rank, match, node)], best first."""
+        terms = tokenize(text)
+        scored = []
+        for n in load_nodes(self.path, self.name, search_candidates(self.path, terms)):
+            match = relevance(n, terms) if n["enabled"] and _wanted(n, ntype, phase) else 0
+            if match > 0:
+                scored.append((round(match + 0.3 * n["priority"], 3), match, n))
+        scored.sort(key=lambda x: (-x[0], x[2]["slug"]))
+        return scored[:top] if top else scored
+
+    def get(self, slug, peek=False):
+        """{raw, enabled, uses, note} or None. Counts one use unless peek; uses is None if not counted."""
+        fp = self.find(slug)
+        if not fp:
+            return None
+        raw, uses = read_text(fp), None
+        if not peek:
+            try:
+                uses = self.use(slug)
+            except Exception:   # a read-only graph can still be read
+                pass
+        return {"raw": raw, "enabled": enabled(parse_frontmatter(raw)[0]), "uses": uses, "note": ""}
+
+    # -- change: every write to the graph's nodes goes through here
+    @contextlib.contextmanager
+    def _change(self):
+        """One change: under the lock, write the nodes and append what was done to the list this
+        yields; the JOURNAL and INDEX then follow. A failed write records nothing."""
+        with graph_lock(self.path):
+            done = []
+            yield done
+            if done:
+                journal(self.path, self.name, [f"{d} ({self.via})" for d in done])
+            reindex(self.path, self.name)
+
+    def use(self, slug, n=1):
+        """Count n uses; the new total, or None when there is no such node. A bump, so not journaled."""
+        fp = self.find(slug)
+        if not fp:
+            return None
+        with graph_lock(self.path):
+            return _bump_uses(fp, n)
+
+    def add(self, slug, text, related=()):
+        """Store a new node; returns what the author should do next."""
+        with self._change() as done:
+            write_new(node_path(self.path, slug), text)
+            done.append(f"create {slug}")
+            # edges are reciprocal; a target that doesn't exist yet stays one-way
+            missing = [r for r in related if not self.find(r)]
+            for r in related:
+                if r not in missing:
+                    link_nodes(self.path, slug, r)
+        return (f"created {slug} — fill its sections with your editor, then reinforce/link as needed"
+                + (f"\n  note: no node yet for related {', '.join(missing)} (one-way until it exists)" if missing else ""))
+
+    def reinforce(self, slug, note=None):
+        """(reinforced, confidence, remark)."""
+        with self._change() as done:
+            n, conf = reinforce_node(self.path, slug)
+            done.append(f"reinforce {slug}" + (f": {_one_line(note)}" if note else ""))
+        return n, conf, ""
+
+    def link(self, a, b):
+        """Whether an edge was added."""
+        with self._change() as done:
+            changed = link_nodes(self.path, a, b)
+            if changed:
+                done.append(f"link {a} {b}")
+        return changed
+
+    def mark(self, slug, what, updates):
+        """Set frontmatter keys, journaled as `what` (pin, disable, ...). Raises FileNotFoundError."""
+        with self._change() as done:
+            set_meta(node_path(self.path, slug), updates)
+            done.append(f"{what} {slug}")
+
+    def edit(self, slug, raw, version=None):
+        """Replace a node's text. version is version_of() the text the edit was made on: if the node has
+        changed since, raises Stale, or FileNotFoundError when it is gone. Without one the edit always lands."""
+        check_raw(slug, raw)
+        p = node_path(self.path, slug)
+        with self._change() as done:
+            cur = read_text(p)
+            if version is not None and cur is None:
+                raise FileNotFoundError(p)
+            if version is not None and version != version_of(cur):
+                raise Stale(slug, cur)
+            updates = {"updated": datetime.date.today().isoformat()}
+            if cur is not None:   # counts are bumped, never edited, so the stored ones win
+                old, new = parse_frontmatter(cur)[0], parse_frontmatter(raw)[0]
+                updates.update({k: old.get(k, 0) for k in COUNT_KEYS if k in old or k in new})
+                if old.get("reinforced", 0) > new.get("reinforced", 0):   # confirmed while the editor was open
+                    updates["confidence"] = _ladder(new.get("confidence", "low"), old["reinforced"])
+            write_text(p, update_frontmatter(raw, updates))
+            done.append(f"{'create' if cur is None else 'edit'} {slug}")
+
+    def delete(self, slug):
+        """Raises FileNotFoundError."""
+        with self._change() as done:
+            os.remove(node_path(self.path, slug))
+            done.append(f"delete {slug}")
+
+    def import_nodes(self, items):
+        """Write [{slug, raw}], replacing nodes that exist; (written, skipped) slugs."""
+        written, skipped = [], []
+        with self._change() as done:
+            for item in items:
+                slug = str(item.get("slug") or "").strip().lower() if isinstance(item, dict) else "(not an object)"
+                try:
+                    p = node_path(self.path, slug)
+                    check_raw(slug, item.get("raw"))
+                except ValueError:
+                    skipped.append(slug or "(blank)")
+                    continue
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                write_text(p, item["raw"])
+                written.append(slug)
+            if written:
+                done.append(f"import {len(written)} written, {len(skipped)} skipped")
+        return written, skipped
+
+    def reindex(self):
+        with graph_lock(self.path):
+            return reindex(self.path, self.name)
+
+
+def _wanted(n, ntype, phase):
+    return (not ntype or n["meta"].get("type") == ntype) and (not phase or in_phase(n, [phase]))
+
+
 # ---- commands ----
-def _remote_filters(a):
-    return {"type": a.type, "phase": a.phase, "all": "1" if getattr(a, "all", False) else None}
-
-
 def cmd_manifest(a):
-    rs, shared = split_roots(a); multi = len(rs) + len(shared) > 1
-    nodes = load_many(rs)
-    unseen = 0   # shared nodes the server left out after --top
-    for name in shared:   # same priority formula on both sides, so one sort is fair
-        r = remote.call(name, "GET", "manifest", dict(_remote_filters(a), top=a.top))
-        nodes += [remote.as_node(c, name) for c in r["nodes"]]
-        unseen += r["total"] - len(r["nodes"])
-    if not a.all:
-        nodes = [n for n in nodes if n["enabled"]]
-    if a.type:
-        nodes = [n for n in nodes if n["meta"].get("type") == a.type]
-    if a.phase:
-        nodes = [n for n in nodes if in_phase(n, [a.phase])]
+    graphs = open_graphs(a); multi = len(graphs) > 1
+    nodes, total = [], 0
+    for g in graphs:   # same priority formula everywhere, so one sort is fair
+        ns, n = g.manifest(a.top, a.type, a.phase, a.all)
+        nodes += ns
+        total += n
     nodes.sort(key=lambda n: (-n["priority"], n["slug"]))
     top = nodes[: a.top] if a.top else nodes
     if a.json:
         print(json.dumps([compact_obj(n) for n in top], indent=2))
         return
-    print(f"# Priority manifest — {len(top)} of {len(nodes) + unseen} node(s)"
-          + f"  [graphs: {', '.join([n for n, _ in rs] + shared)}]"
+    print(f"# Priority manifest — {len(top)} of {total} node(s)"
+          + f"  [graphs: {', '.join(g.name for g in graphs)}]"
           + (f" (type={a.type})" if a.type else "") + "  [priority  slug  [type]  (conf·reinf·uses) — summary]")
     for n in top:
         print(compact_line(n, multi))
@@ -699,38 +940,17 @@ def cmd_manifest(a):
           f"{'<graph>:<slug>' if multi else '<slug>'} [...]")
 
 
-def _rank(nodes, terms, a):
-    """[(final, match, node)] best first, as personal recall has always ranked."""
-    nodes = [n for n in nodes if n["enabled"]]
-    if a.type:
-        nodes = [n for n in nodes if n["meta"].get("type") == a.type]
-    if a.phase:
-        nodes = [n for n in nodes if in_phase(n, [a.phase])]
-    scored = []
-    for n in nodes:
-        rel = relevance(n, terms)
-        if rel > 0:
-            final = round(rel + 0.3 * n["priority"], 3)
-            scored.append((final, rel, n))
-    scored.sort(key=lambda x: (-x[0], x[2]["slug"]))
-    return scored
-
-
 def cmd_query(a):
-    terms = tokenize(a.terms)
-    rs, shared = split_roots(a); multi = len(rs) + len(shared) > 1
-    if not terms:
+    if not tokenize(a.terms):
         return cmd_manifest(a)
-    if not shared:
-        scored = _rank(load_many(rs, terms), terms, a)
-    else:
-        # scores from different engines aren't comparable: each graph ranks its own hits,
-        # then merge by position (1st of every graph before any 2nd)
-        lists = [_rank(load_many([r], terms), terms, a) for r in rs]
-        for name in shared:
-            r = remote.call(name, "GET", "query", dict(_remote_filters(a), q=a.terms, top=a.top or 50))
-            lists.append([(c["rank"], c["match"], remote.as_node(c, name)) for c in r["nodes"]])
+    graphs = open_graphs(a); multi = len(graphs) > 1
+    lists = [g.search(a.terms, a.top, a.type, a.phase) for g in graphs]
+    if any(g.shared for g in graphs):
+        # scores from different engines aren't comparable, so merge by position:
+        # 1st of every graph before any 2nd
         scored = [x for tier in itertools.zip_longest(*lists) for x in tier if x]
+    else:
+        scored = sorted(itertools.chain(*lists), key=lambda x: (-x[0], x[2]["slug"]))
     top = scored[: a.top] if a.top else scored
     if a.json:
         print(json.dumps([compact_obj(n, {"match": rel, "rank": final}) for final, rel, n in top], indent=2))
@@ -738,7 +958,7 @@ def cmd_query(a):
     if not top:
         print(f"# No matches for: {a.terms}\nTry broader terms, or: python3 kb.py manifest")
         return
-    print(f"# Query: {a.terms!r} — {len(top)} hit(s)  [graphs: {', '.join([n for n, _ in rs] + shared)}]"
+    print(f"# Query: {a.terms!r} — {len(top)} hit(s)  [graphs: {', '.join(g.name for g in graphs)}]"
           "  [rank(match)  slug  [type]  (conf·reinf·uses) — summary]")
     for final, rel, n in top:
         print(f"{final:6.2f}(m{rel})  {compact_line(n, multi)}")
@@ -748,96 +968,56 @@ def cmd_query(a):
 
 def _bump_uses(p, n=1):
     meta, _ = parse_frontmatter(read_text(p))
-    new = _int(meta.get("uses", 0)) + n
+    new = meta.get("uses", 0) + n
     set_meta(p, {"uses": str(new)})
     return new
 
 
-def _shared_target(token, rs, shared):
-    """(shared graph, slug) when a get/use token points at a shared graph, else None."""
-    if ":" in token and remote.is_shared(token.split(":", 1)[0]):
-        name, slug = token.split(":", 1)
-        remote.split(name)
-        return name, slug
-    if ":" not in token and not rs and len(shared) == 1:
-        return shared[0], token
-    return None
-
-
-def _get_shared(a, name, slug, multi):
-    try:
-        n = remote.call(name, "GET", "node/" + slug)
-    except remote.RemoteError as e:
-        if e.status == 404:
-            return False
-        raise
-    used = ""
-    if not a.peek:
-        used = f"  (uses→{remote.call(name, 'POST', 'node/' + slug + '/use')['uses']})"
-    flag = "" if enabled(n["meta"]) else "  [DISABLED — normally skipped on induce]"
-    print(f"\n===== {name}:{slug} (v{n['version']} by {n['author']}){flag}{used} =====")
-    print(n["raw"].rstrip())
-    return True
-
-
 def cmd_get(a):
-    rs, shared = split_roots(a); multi = len(rs) + len(shared) > 1
+    graphs = open_graphs(a)
     missing = []
     for token in a.slugs:
-        st = _shared_target(token, rs, shared)
-        if st:
-            if not _get_shared(a, st[0], st[1], multi):
-                missing.append(token)
-            continue
-        hit = find_node(rs, token)
-        if not hit:
+        where, slug = locate(graphs, token)
+        g, n = next(((g, n) for g in where for n in [g.get(slug, a.peek)] if n), (None, None))
+        if not n:
             missing.append(token)
             continue
-        graph, _d, slug, fp = hit
-        with open(fp, "r", encoding="utf-8") as fh:
-            raw = fh.read()
-        meta, _ = parse_frontmatter(raw)
-        used = ""
-        if not a.peek:
-            try:
-                used = f"  (uses→{_bump_uses(fp)})"
-            except Exception:
-                used = ""
-        flag = "" if enabled(meta) else "  [DISABLED — normally skipped on induce]"
-        label = f"{graph}:{slug}" if multi else slug
-        print(f"\n===== {label}{flag}{used} =====")
-        print(raw.rstrip())
+        label = f"{g.name}:{slug}" if g.shared or len(graphs) > 1 else slug
+        used = f"  (uses→{n['uses']})" if n["uses"] is not None else ""
+        flag = "" if n["enabled"] else "  [DISABLED — normally skipped on induce]"
+        print(f"\n===== {label}{n['note']}{flag}{used} =====")
+        print(n["raw"].rstrip())
     if missing:
         print(f"\n# not found: {', '.join(missing)}", file=sys.stderr)
 
 
 def cmd_use(a):
-    rs, shared = split_roots(a)
-    st = _shared_target(a.slug, rs, shared)
-    if st:
-        if a.n != 1:
-            raise ValueError("shared graphs count one use per member per day; --n is refused")
-        print(f"{st[0]}:{st[1]}: uses → {remote.call(st[0], 'POST', 'node/' + st[1] + '/use')['uses']}")
-        return
-    hit = find_node(rs, a.slug)
-    if not hit:
-        print(f"error: not found: {a.slug}", file=sys.stderr)
-        return 1
-    print(f"{hit[0]}:{hit[2]}: uses → {_bump_uses(hit[3], a.n)}")
+    where, slug = locate(open_graphs(a), a.slug)
+    for g in where:
+        uses = g.use(slug, a.n)
+        if uses is not None:
+            print(f"{g.name}:{slug}: uses → {uses}")
+            return
+    print(f"error: not found: {a.slug}", file=sys.stderr)
+    return 1
 
 
 def cmd_pin(a):
-    hit = find_node(roots(a), a.slug)
-    if not hit:
-        print(f"error: not found: {a.slug}", file=sys.stderr)
-        return 1
-    set_meta(hit[3], {"pin": "false" if a.off else "true"})
-    print(f"{hit[0]}:{hit[2]}: {'unpinned' if a.off else 'pinned ★'}")
+    where, slug = locate([PersonalGraph(n, p) for n, p in roots(a)], a.slug)
+    for g in where:
+        if g.shared:
+            raise ValueError(f"{g.name} is a shared graph: only its admins set pin, with `kb.py put` or the web UI")
+        if g.find(slug):
+            g.mark(slug, "unpin" if a.off else "pin", {"pin": "false" if a.off else "true"})
+            print(f"{g.name}:{slug}: {'unpinned' if a.off else 'pinned ★'}")
+            return
+    print(f"error: not found: {a.slug}", file=sys.stderr)
+    return 1
 
 
 def cmd_stats(a):
     rs = roots(a); multi = len(rs) > 1
-    nodes = load_many(rs)
+    nodes = [n for name, p in rs for n in load_nodes(p, name)]
     en = [n for n in nodes if n["enabled"]]
     by_type = {}
     for n in en:
@@ -856,18 +1036,7 @@ def cmd_reindex(a):
         if not os.path.isdir(nodes_dir(p)):
             print(f"error: no such graph: {name}", file=sys.stderr)
             return 1
-        print(f"{name}: INDEX.md rebuilt ({reindex(p, name)} node(s))")
-
-
-def _write_root(a):
-    """The one graph a write command targets. Never creates a graph implicitly."""
-    rs = roots(a)
-    if len(rs) != 1:
-        raise ValueError("write commands take exactly one --graph")
-    name, p = rs[0]
-    if name != "default" and not os.path.isdir(p):
-        raise ValueError(f"no such graph: {name} (create it with: kb.py new {name})")
-    return name, p
+        print(f"{name}: INDEX.md rebuilt ({PersonalGraph(name, p).reindex()} node(s))")
 
 
 def _csv(s):
@@ -875,88 +1044,55 @@ def _csv(s):
 
 
 def _write_cmd(fn):
-    """Run one node write, report missing/duplicate nodes as a clean error, then rebuild INDEX.
-    A shared --graph goes to fn.shared(a, name) instead, when the command has one."""
+    """Run one node write on the one graph named, and report a missing or duplicate node cleanly.
+    Never creates a graph implicitly."""
     def run(a):
-        rs, shared = split_roots(a)
-        if shared:
-            if len(rs) + len(shared) != 1:
-                raise ValueError("write commands take exactly one --graph")
-            if not hasattr(run, "shared"):
-                raise ValueError(f"{shared[0]} is a shared graph: edit it with `kb.py put` or the web UI")
-            print(f"{shared[0]}: {run.shared(a, shared[0])}")
-            return
-        name, p = _write_root(a)
+        graphs = open_graphs(a)
+        if len(graphs) != 1:
+            raise ValueError("write commands take exactly one --graph")
+        g = graphs[0]
+        if not g.shared and g.name != "default" and not os.path.isdir(g.path):
+            raise ValueError(f"no such graph: {g.name} (create it with: kb.py new {g.name})")
         try:
-            msg = fn(a, p)
+            print(f"{g.name}: {fn(a, g)}")
         except (FileExistsError, FileNotFoundError) as e:
             what = "already exists" if isinstance(e, FileExistsError) else "not found"
             print(f"error: node {what}: {os.path.splitext(os.path.basename(str(e.filename2 or e.filename or e)))[0]}",
                   file=sys.stderr)
             return 1
-        reindex(p, name)
-        print(f"{name}: {msg}")
     return run
 
 
 @_write_cmd
-def cmd_add(a, p):
-    create_node(p, a.slug, a.title or a.slug, a.type, _csv(a.tags), a.summary or "", _csv(a.phase),
-                a.rule or "", _csv(a.vuln_class), _csv(a.related), a.confidence, pin=a.pin)
-    missing = []
-    for r in _csv(a.related):   # edges are reciprocal; a target that doesn't exist yet stays one-way
-        if os.path.exists(node_path(p, r)):
-            link_nodes(p, a.slug, r)
-        else:
-            missing.append(r)
-    return (f"created {a.slug} — fill its sections with your editor, then reinforce/link as needed"
-            + (f"\n  note: no node yet for related {', '.join(missing)} (one-way until it exists)" if missing else ""))
-
-
-def _add_shared(a, name):
-    raw = render_node(a.slug, a.title or a.slug, a.type, _csv(a.tags), a.summary or "", _csv(a.phase),
-                      a.rule or "", _csv(a.vuln_class), _csv(a.related), a.confidence, pin=a.pin)
-    remote.call(name, "POST", "node", body={"slug": a.slug, "raw": raw + "\n"})
-    return (f"created {a.slug} (v1) — edit it with: kb.py --graph {name} get --peek {a.slug}, then put"
-            + ("\n  note: related: links on shared graphs are one-way; add the reverse with put" if a.related else ""))
-
-
-cmd_add.shared = _add_shared
+def cmd_add(a, g):
+    related = _csv(a.related)
+    return g.add(a.slug, render_node(a.slug, a.title or a.slug, a.type, _csv(a.tags), a.summary or "", _csv(a.phase),
+                                     a.rule or "", _csv(a.vuln_class), related, a.confidence, pin=a.pin), related)
 
 
 @_write_cmd
-def cmd_reinforce(a, p):
-    n, conf = reinforce_node(p, a.slug)
-    return f"{a.slug}: reinforced → {n}, confidence → {conf}"
-
-
-def _reinforce_shared(a, name):
-    if not (a.note or "").strip():
-        raise ValueError("shared graphs need --note naming the assessment that confirmed it")
-    r = remote.call(name, "POST", f"node/{a.slug}/reinforce", body={"note": a.note})
-    told = "" if r["counted"] else " (you had already confirmed it; each member counts once)"
-    return f"{a.slug}: reinforced → {r['reinforced']}, confidence → {r['confidence']}{told}"
-
-
-cmd_reinforce.shared = _reinforce_shared
+def cmd_reinforce(a, g):
+    n, conf, remark = g.reinforce(a.slug, a.note)
+    return f"{a.slug}: reinforced → {n}, confidence → {conf}{remark}"
 
 
 def cmd_put(a):
     """Replace a shared node's text. --version is the one you read; a stale one is refused."""
-    rs, shared = split_roots(a)
-    if rs or len(shared) != 1:
+    graphs = open_graphs(a)
+    if len(graphs) != 1 or not graphs[0].shared:
         raise ValueError("put works on exactly one shared graph (personal nodes are plain files: edit them)")
+    name = graphs[0].name
     raw = sys.stdin.read() if a.file == "-" else read_text(a.file)
     if raw is None:
         raise ValueError(f"no such file: {a.file}")
     try:
-        r = remote.call(shared[0], "PUT", "node/" + a.slug, body={"raw": raw, "version": a.version})
+        r = remote.call(name, "PUT", "node/" + a.slug, body={"raw": raw, "version": a.version})
     except remote.RemoteError as e:
         if e.status == 409:
-            print(f"error: {e}\n  re-read with: kb.py --graph {shared[0]} get --peek {a.slug}", file=sys.stderr)
+            print(f"error: {e}\n  re-read with: kb.py --graph {name} get --peek {a.slug}", file=sys.stderr)
             return 1
         raise
-    print(f"{shared[0]}:{a.slug}: saved as v{r['version']}")
+    print(f"{name}:{a.slug}: saved as v{r['version']}")
 
 
 def cmd_publish(a):
@@ -974,7 +1110,14 @@ def cmd_publish(a):
     body = {"nodes": [{"slug": n["slug"], "raw": n["raw"]} for n in load_nodes(src, a.personal)]}
     if lay:
         body["layout"] = lay
-    r = remote.call(a.shared, "POST", "import", body=body)
+    try:
+        r = remote.call(a.shared, "POST", "import", body=body)
+    except remote.RemoteError:   # don't leave the empty graph just created: it would block a retry
+        try:
+            remote.call(a.shared, "DELETE", "graph", {"confirm": graph})
+        except remote.RemoteError:
+            print(f"warning: {a.shared} was created but is empty; delete it before you retry", file=sys.stderr)
+        raise
     print(f"published {a.personal} → {a.shared}: {len(r['written'])} node(s)"
           + (f"; skipped {', '.join(r['skipped'])}" if r["skipped"] else ""))
     print(f"use it:  --graph {a.shared}   (you are its admin; add members in the web UI or POST /api/members)")
@@ -982,20 +1125,22 @@ def cmd_publish(a):
 
 def cmd_export(a):
     """Copy a shared graph into a NEW personal graph, once."""
+    d = remote.call(a.shared, "GET", "export", {"format": "json"})   # first: a failure must leave nothing behind
     ok, msg, p = create_graph(a.personal)
     if not ok:
         raise ValueError(msg)
-    d = remote.call(a.shared, "GET", "export", {"format": "json"})
-    for n in d["nodes"]:
-        write_text(node_path(p, n["slug"]), n["raw"])
+    written, skipped = PersonalGraph(a.personal, p).import_nodes(d["nodes"])
     if d.get("layout"):
         write_text(os.path.join(p, "layout.json"), json.dumps({"positions": d["layout"]}))
-    print(f"exported {a.shared} → {a.personal}: {len(d['nodes'])} node(s) in {p} ({reindex(p, a.personal)} indexed)")
+    print(f"exported {a.shared} → {a.personal}: {len(written)} node(s) in {p}"
+          + (f"; skipped {', '.join(skipped)}" if skipped else ""))
 
 
 @_write_cmd
-def cmd_link(a, p):
-    return f"{a.slug} ↔ {a.other}: " + ("linked" if link_nodes(p, a.slug, a.other) else "already linked")
+def cmd_link(a, g):
+    if g.shared:
+        raise ValueError(f"{g.name} is a shared graph: edit related: with `kb.py put` or the web UI")
+    return f"{a.slug} ↔ {a.other}: " + ("linked" if g.link(a.slug, a.other) else "already linked")
 
 
 def cmd_graphs(a):

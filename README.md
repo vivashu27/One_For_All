@@ -146,7 +146,8 @@ team by accident. Rules of a shared graph:
 
 Hooks use a shared graph only when the project's `.claude/one-for-all.json` lists it
 (`"graphs": ["team/web"]`). Injected shared rules name their graph and author; a hook waits at most
-1.5 s for the server and otherwise uses the last copy, marked `cached <age>`. Writes while the server
+1.5 s for the server and, if it can't answer, uses the last copy for up to 7 days, marked `cached <age>`.
+If the server answers that you no longer have access, that copy is deleted. Writes while the server
 is unreachable fail and nothing is queued. The web UI for a shared graph is served by the graph server
 itself (open its URL, paste your token once; it is kept in an HttpOnly cookie).
 
@@ -169,7 +170,8 @@ graph's rules **enforced**, not just available, for the whole session and every 
 { "graphs": ["default"], "pin": ["extra-slug"], "disable": ["scanner-node-banned-here"] }
 ```
 
-All keys are optional; an empty `{}` opts in. Put `{"rules": "global"}` in
+All keys are optional; an empty `{}` opts in. `pin` makes a node of a personal graph a rule for this
+project; it does not reach shared graphs, where only an admin can make a rule. Put `{"rules": "global"}` in
 `~/.claude/one-for-all.json` to opt in everywhere. Then:
 
 | Hook | Injects |
@@ -207,7 +209,9 @@ sync with `/build-knowledge` and `/induce-knowledge`.
   (technique / tool / reference / lesson / workflow / reporting / vuln-class); **All** /
   **None** shortcuts; **Hide disabled** removes retired nodes from the view.
 - **Edit** — open a node → **Edit** the raw markdown+frontmatter → **Save** (the `id`
-  is validated against the slug and `updated` is set automatically); **New node** via a
+  is validated against the slug and `updated` is set automatically). Uses and confirmations agents
+  add while you type are kept; if the text itself changed, the save is refused and shows you the
+  current text to merge. **New node** via a
   dialog; **Delete**; **Reindex** regenerates `INDEX.md` from the nodes.
 - **Share / backup** — **Export** the whole graph as `.zip` (markdown) or `.json`,
   **Import** a teammate's `.json`, or serve live on the LAN with `--host 0.0.0.0`
@@ -218,7 +222,7 @@ validated and all file access is confined to `nodes/`; non-localhost binds print
 warning and should be paired with `--token` (the UI forwards the token on every API
 call). Writes are additionally protected against cross-site requests (any POST/PUT/DELETE
 carrying a foreign `Origin` is refused, so a web page you visit cannot touch your
-knowledge base), capped at 8 MB per request, serialised with a lock, and written
+knowledge base), capped at 8 MB per request, serialised with a lock that `kb.py` shares, and written
 atomically.
 
 Tests: `./tests/run.sh` — plain `python3` + `node`, no framework or dependencies. Run it directly without the plugin if you like:
@@ -243,7 +247,7 @@ rules in the skill.
   (independent of any assessment's working directory, so it is shared by every
   session).
   - `INDEX.md` — the graph hub (nodes grouped by type + a link map)
-  - `JOURNAL.md` — dated log of how the graph grew
+  - `JOURNAL.md` — every change made with `kb.py` or the web UI, plus agents' session notes
   - `nodes/<slug>.md` — one node per idea; frontmatter metadata + `[[wikilink]]` edges
 - The plugin ships starter knowledge in `knowledge-seed/`, copied into the live
   store on first run (idempotent — your edits are never overwritten).
@@ -269,7 +273,8 @@ Bug_Bounty_Knowledge_Memory_builder/
 ├── tests/                    # no framework: python3 + node. Run: ./tests/run.sh
 ├── web/                      # local web interface + retrieval CLI (dependency-free)
 │   ├── server.py             # stdlib HTTP server: JSON API + static files
-│   ├── kb.py                 # priority-ranked, just-in-time recall CLI
+│   ├── kb.py                 # recall and write CLI; owns the node format and personal graphs
+│   ├── remote.py             # shared graphs: the client for a graph server
 │   └── static/               # index.html, style.css, app.js (offline UI)
 ├── knowledge-seed/           # starter graph (template, copied to the live store)
 │   ├── INDEX.md
