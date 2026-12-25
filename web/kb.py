@@ -905,7 +905,8 @@ class PersonalGraph:
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 write_text(p, item["raw"])
                 written.append(slug)
-            done.append(f"import {len(written)} written, {len(skipped)} skipped")
+            if written:
+                done.append(f"import {len(written)} written, {len(skipped)} skipped")
         return written, skipped
 
     def reindex(self):

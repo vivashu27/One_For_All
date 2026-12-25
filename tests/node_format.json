@@ -38,7 +38,7 @@
   },
   {
    "name": "bare scalars where lists belong",
-   "raw": "---\nid: x\ntags: burp\nvuln_class: idor\nrelated: a-b\nphase: Recon\nupdated: 2026-01-01\n---\n\nplain first line\n",
+   "raw": "---\nid: x\ntags: burp\nvuln_class: idor\nrelated: a-b\nphase: Recon\nconfidence: low\nupdated: 2026-01-01\n---\n\nplain first line\n",
    "meta": {
     "tags": [
      "burp"
@@ -51,7 +51,8 @@
     ],
     "phase": [
      "recon"
-    ]
+    ],
+    "confidence": "low"
    },
    "summary": "plain first line",
    "priority": 4,

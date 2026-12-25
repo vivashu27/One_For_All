@@ -605,11 +605,17 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
                 // hooks: every rule, plus the top N others of each phase as pointers. The hook filters by
                 // phase afterwards, so one overall top N could leave a phase with none.
                 let mut seen: HashMap<String, usize> = HashMap::new();
-                nodes.retain(|n| fm::is_rule(&n.meta) || fm::phases(&n.meta).into_iter().fold(false, |keep, p| {
-                    let c = seen.entry(p).or_default();
-                    *c += 1;
-                    keep || top == 0 || *c <= top
-                }));
+                nodes.retain(|n| {
+                    let mut keep = top == 0 || fm::is_rule(&n.meta);
+                    if !keep {
+                        for p in fm::phases(&n.meta) {
+                            let c = seen.entry(p).or_default();
+                            *c += 1;
+                            keep |= *c <= top;
+                        }
+                    }
+                    keep
+                });
             } else if top > 0 {
                 nodes.truncate(top);
             }

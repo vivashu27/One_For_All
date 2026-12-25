@@ -3,6 +3,46 @@
 Release notes for One_For_All. The version lives in `.claude-plugin/plugin.json`; each release is
 tagged `vX.Y.Z` on `main` after its PR merges, and its GitHub release uses the entry below.
 
+## [1.5.0] - 2026-12-25
+
+Fixes who can put a rule in your session, and stops the web UI and agents overwriting each other.
+
+### Security
+- A project's `"pin"` no longer turns a shared graph's node into a standing rule. Any writer could own
+  that slug; only a graph's admins can make a rule there (ADR 0003).
+- Cached shared rules are used only when the server can't answer, and for at most 7 days. When the server
+  says you no longer have access, the cached copy is deleted. Before, a revoked member kept them for good.
+- The Python and Rust readers now agree on control characters around `pin:`, so a writer can't store a pin
+  that only shows up after `kb.py export`.
+
+### Fixed
+- **Web edits keep agents' bumps.** Saving in the web UI used to reset uses, confirmations and confidence
+  to what they were when you opened the node. If the text itself changed meanwhile, the save is refused
+  and shows the current text. Saving a deleted node no longer brings it back.
+- **Parallel agents don't lose changes.** `kb.py` and the web server share one lock per graph.
+- **One bad hand edit stays one bad node.** `tags: burp` crashed `query`, and `reinforced: -1` silently
+  dropped every rule of the graph. A file that isn't UTF-8 is skipped with a warning.
+- Hooks name nodes of a personal graph other than `default` as `graph:slug`, so the `get` they suggest works.
+- Prompt recall holds shared graphs to the same match threshold as personal ones.
+- A failed `publish` or `export` no longer leaves an empty graph that blocks the retry.
+- A phase with few nodes gets its own pointers from a shared graph (needs the 1.5.0 graph server).
+
+### What's new
+- `kb.py` and the web UI record every change to a personal graph in `JOURNAL.md`, under
+  `## <date> — Changes`. Agents' own entries are left alone.
+- `get` and `use` with a bare slug look in every graph named, shared ones included.
+
+### Upgrading
+- Nothing to do for personal graphs. If a project's `"pin"` named a shared graph's node, ask one of its
+  admins to pin it. Rebuild the graph server to get the per-phase pointers and the pin check.
+- Import now skips a node whose `id:` differs from its slug, as saving it already did.
+
+### Known limitations
+- Editing a node file directly bypasses the lock and the JOURNAL; run `kb.py reindex` afterwards.
+- The lock has been tested on Linux only.
+
+**Full changelog:** https://github.com/vivashu27/One_For_All/compare/v1.4.0...v1.5.0
+
 ## [1.4.0] - 2026-12-16
 
 Teams can now share a graph. A **shared graph** lives on a **graph server** (one Rust binary in
@@ -80,6 +120,7 @@ once. Personal graphs stay plain markdown, and large ones now search much faster
 - First release: `/build-knowledge`, `/induce-knowledge`, `/recall-knowledge`, `/serve-knowledge`,
   multiple graphs, the SessionStart hook; Python stdlib and vanilla JS only.
 
+[1.5.0]: https://github.com/vivashu27/One_For_All/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/vivashu27/One_For_All/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/vivashu27/One_For_All/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/vivashu27/One_For_All/compare/v1.1.0...v1.2.0

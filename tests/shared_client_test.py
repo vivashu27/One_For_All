@@ -171,6 +171,16 @@ try:
     ctx, took = hook("SessionStart", source="startup")
     ck("offline rules come from the cache, marked", "Always confirm scope first." in ctx and "cached" in ctx)
     ck("offline hook stays fast", took < 3)
+    import http.server, threading
+    class Busy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(429); self.send_header("Content-Length", "0"); self.end_headers()
+        def log_message(self, *a):
+            pass
+    busy = http.server.HTTPServer(("127.0.0.1", port), Busy)
+    threading.Thread(target=busy.serve_forever, daemon=True).start()
+    ck("a busy server is not a refusal: cached rules stay", "Always confirm scope first." in hook("SessionStart")[0])
+    busy.shutdown(); busy.server_close()
     ck("a revoked member gets nothing offline either", "Always confirm scope first." not in hook("SessionStart", cwd=BOBS)[0])
     p = os.path.join(cdir, "one-for-all-cache", "srv__web.json")
     d = json.load(open(p)); d["at"] -= 8 * 86400; json.dump(d, open(p, "w"))

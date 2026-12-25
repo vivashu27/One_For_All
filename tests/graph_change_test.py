@@ -93,6 +93,9 @@ try:
     ck("import skips a node whose id is not its slug, and one that is not text",
        st == 200 and r["written"] == ["imp"] and r["skipped"] == ["wrong", "num"])
 
+    req("POST", "/api/import", {"nodes": [{"slug": "num", "raw": 5}]})
+    ck("an import that writes nothing is not a change", "import 0 written" not in read("JOURNAL.md"))
+
     # ---- every change is in the JOURNAL with who made it; bumps from recall are not
     cli("pin", "ssrf")
     req("POST", "/api/node/ssrf/enabled", {"enabled": False})

@@ -21,6 +21,7 @@ CACHE = "~/.claude/one-for-all-cache"
 HOOK_TIMEOUT = 1.5     # a hook must never hold up a prompt for long
 CLI_TIMEOUT = 15
 CACHE_MAX = 7 * 86400  # rules older than this may come from someone who has since lost access
+NO_ACCESS = (400, 401, 403, 404)   # revoked, removed from the graph (400: it doesn't exist for you), or gone
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
 
 
@@ -171,9 +172,9 @@ def rules_and_pointers(name, timeout=HOOK_TIMEOUT, top=30):
         nodes = call(name, "GET", "manifest", {"rules": "1", "top": top}, timeout=timeout)["nodes"]
         _save_cache(p, nodes)
     except RemoteError as e:
-        if not e.offline and (e.status or 0) < 500:
-            if e.status:   # the server answered no: revoked, removed, or the graph is gone
-                _forget(p)
+        if e.status in NO_ACCESS:
+            _delete_cache(p)
+        if e.status in NO_ACCESS or not (e.offline or e.status):   # refused, or this machine isn't set up for it
             return []
         nodes, age = _load_cache(p)
     out = []
@@ -207,7 +208,7 @@ def _load_cache(p):
         return [], None
 
 
-def _forget(p):
+def _delete_cache(p):
     try:
         os.remove(p)
     except OSError:
