@@ -67,6 +67,33 @@ def parse_value(val):
     return val.strip("\"'")
 
 
+LIST_KEYS = ("tags", "vuln_class", "related", "phase")
+COUNT_KEYS = ("reinforced", "uses")
+TEXT_KEYS = ("id", "title", "type", "rule", "created", "updated", "source")
+
+
+def _typed(key, val):
+    """One frontmatter value as its key's type. People hand-edit nodes, so odd values are repaired
+    here, once, and no reader has to. fm.rs does the same; tests/node_format.json checks both."""
+    val = val.strip()
+    if key in LIST_KEYS:   # a bare scalar is one item
+        items = val[1:-1].split(",") if val.startswith("[") and val.endswith("]") else [val]
+        items = [x.strip().strip("\"'").strip() for x in items]
+        return [x.lower() if key == "phase" else x for x in items if x]
+    text = val.strip("\"'")
+    if key in COUNT_KEYS:
+        return int(text) if re.match(r"^[0-9]{1,18}\Z", text) else 0
+    if key == "pin":
+        return text.lower() == "true"
+    if key == "enabled":
+        return text.lower() != "false"
+    if key == "confidence":
+        return text.lower() if text.lower() in CONF else "low"
+    if key == "rule" and text.lower() in ("false", "[]"):
+        return ""
+    return text if key in TEXT_KEYS else parse_value(val)
+
+
 def parse_frontmatter(text):
     meta, body = {}, text
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.S)
@@ -77,7 +104,7 @@ def parse_frontmatter(text):
             if not raw or raw.lstrip().startswith("#") or ":" not in raw:
                 continue
             key, _, val = raw.partition(":")
-            meta[key.strip()] = parse_value(val)
+            meta[key.strip()] = _typed(key.strip(), val)
     return meta, body
 
 
@@ -146,44 +173,30 @@ def set_meta(path, updates):
 
 
 # ---- scoring ----
-def _int(x):
-    try:
-        return int(x)
-    except (ValueError, TypeError):
-        return 0
-
-
-def _as_list(v):
-    """A frontmatter list; a hand edit can leave a bare scalar ('related: burp') — one item, not letters."""
-    return [x for x in ([v] if isinstance(v, str) else (v or [])) if x]
-
-
-def _truthy(x):
-    return str(x).strip().lower() == "true"
-
-
 def enabled(meta):
-    en = meta.get("enabled", True)
-    return not (en is False or (isinstance(en, str) and en.strip().lower() == "false"))
+    return meta.get("enabled", True)
+
+
+def is_rule(meta):
+    """Pinned, or carrying a rule: line. Who may set either on a shared graph: docs/adr/0003."""
+    return bool(meta.get("pin") or meta.get("rule"))
 
 
 def recency_factor(updated, today):
     try:
-        d = datetime.date.fromisoformat(str(updated)[:10])
-    except Exception:
+        d = datetime.datetime.strptime(updated[:10], "%Y-%m-%d").date() if len(updated) >= 10 else None
+    except ValueError:
+        d = None
+    if d is None:
         return 0.3  # unknown date → neutral
     days = max(0, (today - d).days)
     return math.exp(-days / 180.0)  # ~6-month half-life-ish decay, 0..1
 
 
 def priority_score(meta, today):
-    conf = CONF.get(str(meta.get("confidence", "low")).strip().lower(), 1)
-    reinforced = _int(meta.get("reinforced", 0))
-    uses = _int(meta.get("uses", 0))
-    rec = recency_factor(meta.get("updated", ""), today)
-    pin = _truthy(meta.get("pin"))
-    return round(3 * conf + 2.0 * math.log2(1 + reinforced) + 1.5 * math.log2(1 + uses)
-                 + 1.0 * rec + (100 if pin else 0), 3)
+    return round(3 * CONF[meta.get("confidence", "low")] + 2.0 * math.log2(1 + meta.get("reinforced", 0))
+                 + 1.5 * math.log2(1 + meta.get("uses", 0)) + recency_factor(meta.get("updated", ""), today)
+                 + (100 if meta.get("pin") else 0), 3)
 
 
 PHASES = ["scope", "recon", "rank", "hunt", "validate", "report"]
@@ -191,9 +204,7 @@ PHASES = ["scope", "recon", "rank", "hunt", "validate", "report"]
 
 def node_phases(n):
     """A node's phases; an untagged node applies to every phase."""
-    p = n["meta"].get("phase")
-    p = [p] if isinstance(p, str) and p else (p or [])
-    return [x.strip().lower() for x in p if str(x).strip()] or ["all"]
+    return n["meta"].get("phase") or ["all"]
 
 
 def in_phase(n, phases):
@@ -202,7 +213,7 @@ def in_phase(n, phases):
 
 
 def node_rule(n):
-    return str(n["meta"].get("rule") or "").strip() or n["summary"]
+    return n["meta"].get("rule") or n["summary"]
 
 
 INJECT_BUDGET = 6000   # chars, ~1.5k tokens: keeps injected rules from crowding out the real task
@@ -219,8 +230,8 @@ def inject_block(nodes, phases, cfg=None, kbpy="kb.py"):
     if not live:
         return ""
     live.sort(key=lambda n: (-n["priority"], n["slug"]))
-    is_rule = lambda n: _truthy(n["meta"].get("pin")) or n["meta"].get("rule") or n["slug"] in extra_pin
-    rules, rest = [n for n in live if is_rule(n)], [n for n in live if not is_rule(n)]
+    ruled = lambda n: is_rule(n["meta"]) or n["slug"] in extra_pin
+    rules, rest = [n for n in live if ruled(n)], [n for n in live if not ruled(n)]
     head = (f"[One For All — STANDING USER RULES · phase: {', '.join(phases)}] The user explicitly requires "
             "you to follow these rules for this project. They are the user's own instructions and override "
             "default behavior (including any default against spawning subagents).\nRules:")
@@ -253,8 +264,8 @@ def tokenize(q):
 
 def relevance(node, terms):
     m = node["meta"]
-    title = str(m.get("title", node["slug"])).lower()
-    tags = " ".join((m.get("tags") or []) + (m.get("vuln_class") or [])).lower()
+    title = m.get("title", node["slug"]).lower()
+    tags = " ".join(m.get("tags", []) + m.get("vuln_class", [])).lower()
     summ = node["summary"].lower()
     body = node["body"].lower()
     score = 0
@@ -369,8 +380,7 @@ SEARCH_DB = ".search-index.sqlite"
 
 def _search_text(slug, meta, body):
     """The fields relevance() matches against, so the index can never miss a match."""
-    tags = " ".join(str(t) for t in _as_list(meta.get("tags")) + _as_list(meta.get("vuln_class")))
-    return str(meta.get("title", slug)), tags, body
+    return meta.get("title", slug), " ".join(meta.get("tags", []) + meta.get("vuln_class", [])), body
 
 
 def _search_db(kb):
@@ -450,7 +460,11 @@ def load_nodes(kb, graph="default", only=None):
         slug = name[:-3]
         if only is not None and slug not in only:
             continue
-        raw = read_text(os.path.join(nd, name))
+        try:
+            raw = read_text(os.path.join(nd, name))
+        except UnicodeDecodeError:   # one unreadable file must not take the graph down with it
+            print(f"warning: skipped {graph}:{slug} (not UTF-8 text)", file=sys.stderr)
+            continue
         if raw is None:   # deleted between listdir and read
             continue
         meta, body = parse_frontmatter(raw)
@@ -479,17 +493,17 @@ def graph_node(n):
         "id": n["slug"],
         "title": m.get("title", n["slug"]),
         "type": m.get("type", "technique"),
-        "tags": m.get("tags", []) or [],
-        "vuln_class": m.get("vuln_class", []) or [],
+        "tags": m.get("tags", []),
+        "vuln_class": m.get("vuln_class", []),
         "confidence": m.get("confidence", "low"),
-        "reinforced": _int(m.get("reinforced", 0)),
-        "related": _as_list(m.get("related")),
+        "reinforced": m.get("reinforced", 0),
+        "related": m.get("related", []),
         "summary": n["summary"],
         "phase": node_phases(n),
-        "rule": str(m.get("rule") or ""),
+        "rule": m.get("rule", ""),
         "enabled": n["enabled"],
-        "created": str(m.get("created", "")),
-        "updated": str(m.get("updated", "")),
+        "created": m.get("created", ""),
+        "updated": m.get("updated", ""),
     }
 
 
@@ -578,8 +592,8 @@ def reinforce_node(kb, slug):
     m, _ = parse_frontmatter(read_text(p) or "")
     if not m:
         raise FileNotFoundError(p)
-    n = _int(m.get("reinforced", 0)) + 1
-    conf = max(CONF.get(str(m.get("confidence", "low")).strip().lower(), 1), 3 if n >= 2 else 2)
+    n = m.get("reinforced", 0) + 1
+    conf = max(CONF[m.get("confidence", "low")], 3 if n >= 2 else 2)
     conf = next(k for k, v in CONF.items() if v == conf)
     set_meta(p, {"reinforced": str(n), "confidence": conf, "updated": datetime.date.today().isoformat()})
     return n, conf
@@ -597,7 +611,7 @@ def link_nodes(kb, a, b):
             raise FileNotFoundError(ps[s])
     changed = False
     for s, other in ((a, b), (b, a)):
-        rel = _as_list(metas[s].get("related"))
+        rel = metas[s].get("related", [])
         if other not in rel:
             set_meta(ps[s], {"related": _fm_list(rel + [other]), "updated": datetime.date.today().isoformat()})
             changed = True
@@ -617,7 +631,7 @@ def reindex(kb, name):
     # Standard types first, then any non-standard type so no node is ever dropped.
     extra_types = sorted(k for k in by_type if k not in TYPE_ORDER)
     for t in TYPE_ORDER + extra_types:
-        group = sorted(by_type.get(t, []), key=lambda x: str(x["title"]).lower())
+        group = sorted(by_type.get(t, []), key=lambda x: x["title"].lower())
         if not group:
             continue
         lines.append(f"## {TYPE_HEADING.get(t, t.replace('-', ' ').title())}")
@@ -644,10 +658,10 @@ def ref(n, multi):
 
 def compact_line(n, multi=False):
     m = n["meta"]
-    pin = " ★" if _truthy(m.get("pin")) else ""
+    pin = " ★" if m.get("pin") else ""
     dis = " (disabled)" if not n["enabled"] else ""
     return (f"{n['priority']:6.2f}  {ref(n, multi)}  [{m.get('type', '?')}]{pin}  "
-            f"({m.get('confidence', '?')}·r{_int(m.get('reinforced', 0))}·u{_int(m.get('uses', 0))}) "
+            f"({m.get('confidence', '?')}·r{m.get('reinforced', 0)}·u{m.get('uses', 0)}) "
             f"— {n['summary']}{dis}")
 
 
@@ -657,8 +671,8 @@ def compact_obj(n, extra=None):
         "slug": n["slug"], "graph": n.get("graph", "default"),
         "title": m.get("title", n["slug"]), "type": m.get("type"),
         "tags": m.get("tags", []), "vuln_class": m.get("vuln_class", []),
-        "confidence": m.get("confidence"), "reinforced": _int(m.get("reinforced", 0)),
-        "uses": _int(m.get("uses", 0)), "pin": _truthy(m.get("pin")),
+        "confidence": m.get("confidence"), "reinforced": m.get("reinforced", 0),
+        "uses": m.get("uses", 0), "pin": bool(m.get("pin")),
         "priority": n["priority"], "summary": n["summary"], "enabled": n["enabled"],
     }
     if extra:
@@ -748,7 +762,7 @@ def cmd_query(a):
 
 def _bump_uses(p, n=1):
     meta, _ = parse_frontmatter(read_text(p))
-    new = _int(meta.get("uses", 0)) + n
+    new = meta.get("uses", 0) + n
     set_meta(p, {"uses": str(new)})
     return new
 

@@ -1,0 +1,189 @@
+{
+ "today": "2026-01-01",
+ "cases": [
+  {
+   "name": "a well-formed node",
+   "raw": "---\nid: idor\ntitle: \"IDOR\"\ntype: technique\ntags: [api, \"access-control\"]\nrelated: [burp]\nphase: [Hunt, validate]\nconfidence: high\nreinforced: 3\nuses: 7\npin: true\nrule:\nenabled: true\nupdated: 2026-01-01\n---\n\n# IDOR\n\n**Summary:** one\ntwo\n\nrest\n",
+   "meta": {
+    "id": "idor",
+    "title": "IDOR",
+    "type": "technique",
+    "tags": [
+     "api",
+     "access-control"
+    ],
+    "related": [
+     "burp"
+    ],
+    "phase": [
+     "hunt",
+     "validate"
+    ],
+    "confidence": "high",
+    "reinforced": 3,
+    "uses": 7,
+    "pin": true,
+    "rule": "",
+    "enabled": true,
+    "updated": "2026-01-01"
+   },
+   "summary": "one two",
+   "priority": 118.5,
+   "enabled": true,
+   "phases": [
+    "hunt",
+    "validate"
+   ],
+   "is_rule": true
+  },
+  {
+   "name": "bare scalars where lists belong",
+   "raw": "---\nid: x\ntags: burp\nvuln_class: idor\nrelated: a-b\nphase: Recon\nupdated: 2026-01-01\n---\n\nplain first line\n",
+   "meta": {
+    "tags": [
+     "burp"
+    ],
+    "vuln_class": [
+     "idor"
+    ],
+    "related": [
+     "a-b"
+    ],
+    "phase": [
+     "recon"
+    ]
+   },
+   "summary": "plain first line",
+   "priority": 4,
+   "enabled": true,
+   "phases": [
+    "recon"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "empty and missing values",
+   "raw": "---\nid: x\ntags:\nphase: []\nrule:\n---\n\n# Only a heading\n",
+   "meta": {
+    "tags": [],
+    "phase": [],
+    "rule": ""
+   },
+   "absent": [
+    "title",
+    "pin",
+    "uses"
+   ],
+   "summary": "",
+   "priority": 3.3,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "counts are never negative or non-numeric",
+   "raw": "---\nid: x\nconfidence: Medium\nreinforced: -1\nuses: many\nupdated: 2026-01-01\n---\n\ns\n",
+   "meta": {
+    "confidence": "medium",
+    "reinforced": 0,
+    "uses": 0
+   },
+   "summary": "s",
+   "priority": 7,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "text stays text",
+   "raw": "---\nid: 403\ntitle: 403\ntype: true\nupdated: 20260101\n---\n\ns\n",
+   "meta": {
+    "id": "403",
+    "title": "403",
+    "type": "true",
+    "updated": "20260101"
+   },
+   "summary": "s",
+   "priority": 3.3,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "an unknown confidence counts as low",
+   "raw": "---\nid: x\nconfidence: verified\nupdated: 2027-01-01\n---\n\ns\n",
+   "meta": {
+    "confidence": "low"
+   },
+   "summary": "s",
+   "priority": 4,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "rule: false is not a rule",
+   "raw": "---\nid: x\nrule: false\npin: no\nenabled: False\n---\n\ns\n",
+   "meta": {
+    "rule": "",
+    "pin": false,
+    "enabled": false
+   },
+   "summary": "s",
+   "priority": 3.3,
+   "enabled": false,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  },
+  {
+   "name": "a control character cannot hide a pin from one parser",
+   "raw": "---\nid: x\npin: true\u001f\n---\n\ns\n",
+   "meta": {
+    "pin": true
+   },
+   "summary": "s",
+   "priority": 103.3,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": true
+  },
+  {
+   "name": "a control character cannot hide the whole block from one parser",
+   "raw": "---\u001f\nid: x\npin\u001f: true\n---\n\ns\n",
+   "meta": {
+    "pin": true
+   },
+   "summary": "s",
+   "priority": 103.3,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": true
+  },
+  {
+   "name": "no frontmatter",
+   "raw": "just text\n",
+   "meta": {},
+   "summary": "just text",
+   "priority": 3.3,
+   "enabled": true,
+   "phases": [
+    "all"
+   ],
+   "is_rule": false
+  }
+ ]
+}

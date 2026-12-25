@@ -389,10 +389,6 @@ fn rule_changed(old: &Meta, new: &Meta) -> bool {
     fm::truthy(old.get("pin")) != fm::truthy(new.get("pin")) || fm::rule(old) != fm::rule(new)
 }
 
-fn is_rule(m: &Meta) -> bool {
-    fm::truthy(m.get("pin")) || !fm::rule(m).is_empty()
-}
-
 const RULE_ADMIN_ONLY: &str = "only graph admins can set pin or rule: on a shared graph";
 
 // ---------------------------------------------------------------- writes
@@ -608,7 +604,7 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
             if qv("rules") == "1" {
                 // hooks: every rule, plus the top N others as pointers
                 let mut others = 0;
-                nodes.retain(|n| is_rule(&n.meta) || { others += 1; top == 0 || others <= top });
+                nodes.retain(|n| fm::is_rule(&n.meta) || { others += 1; top == 0 || others <= top });
             } else if top > 0 {
                 nodes.truncate(top);
             }
@@ -755,7 +751,7 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
                                        &str_list(d.get("tags"))?, s(&d, "summary"), &str_list(d.get("phase"))?,
                                        s(&d, "rule"), &today().to_string()).map_err(|e| err(S::BAD_REQUEST, e))?,
             };
-            if is_rule(&fm::parse(&raw).0) && role < Role::Admin {
+            if fm::is_rule(&fm::parse(&raw).0) && role < Role::Admin {
                 return Err(err(S::FORBIDDEN, RULE_ADMIN_ONLY));
             }
             if let Some(r) = get_row(c, g, &slug)? {
@@ -779,7 +775,7 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
                 let slug = s(it, "slug").trim().to_lowercase();
                 let raw = s(it, "raw");
                 let fine = fm::SLUG.is_match(&slug) && valid_raw(&slug, raw).is_ok()
-                    && (role == Role::Admin || !is_rule(&fm::parse(raw).0))
+                    && (role == Role::Admin || !fm::is_rule(&fm::parse(raw).0))
                     && get_row(c, g, &slug)?.is_none();
                 if fine {
                     insert_node(c, g, &slug, &with_newline(raw), who)?;
