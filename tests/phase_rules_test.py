@@ -56,6 +56,12 @@ try:
     ck("project disable drops a node", "Delegate every task" not in blk)
     ck("project pin promotes a node to the rules tier",
        blk.index("recon-trick") < blk.index("Pointers") if "Pointers" in blk else "recon-trick" in blk)
+    team = dict(ns["recon-trick"], graph="team/x", label="team/x:recon-trick by bob")
+    blk, _ = kb.inject_block([team], ["recon"], {"pin": ["recon-trick"]})
+    ck("a project pin can't turn a shared graph's node into a rule",
+       "recon-trick" in blk and "recon-trick" not in blk.split("Pointers")[0])
+    ck("a project disable still drops a shared graph's node",
+       kb.inject_block([team], ["recon"], {"disable": ["recon-trick"]})[0] == "")
     for i in range(40):
         node(f"rule-{i:02d}", {"type": "lesson", "phase": "[recon]", "rule": "x" * 300})
     blk, _ = kb.inject_block(kb.load_nodes(kb.DEFAULT_KB), ["recon"])

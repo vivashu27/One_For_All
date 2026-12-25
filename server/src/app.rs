@@ -602,9 +602,14 @@ fn api(app: &App, method: &Method, path: &str, q: &HashMap<String, String>, h: &
             let total = nodes.len();
             let top = qv("top").parse::<usize>().unwrap_or(0);
             if qv("rules") == "1" {
-                // hooks: every rule, plus the top N others as pointers
-                let mut others = 0;
-                nodes.retain(|n| fm::is_rule(&n.meta) || { others += 1; top == 0 || others <= top });
+                // hooks: every rule, plus the top N others of each phase as pointers. The hook filters by
+                // phase afterwards, so one overall top N could leave a phase with none.
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                nodes.retain(|n| fm::is_rule(&n.meta) || fm::phases(&n.meta).into_iter().fold(false, |keep, p| {
+                    let c = seen.entry(p).or_default();
+                    *c += 1;
+                    keep || top == 0 || *c <= top
+                }));
             } else if top > 0 {
                 nodes.truncate(top);
             }

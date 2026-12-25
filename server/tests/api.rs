@@ -123,6 +123,20 @@ fn only_admins_make_rules() {
 }
 
 #[test]
+fn hook_pointers_cover_every_phase() {
+    let (s, alice, _, _) = team();
+    for i in 0..5 {
+        let raw = format!("---\nid: recon-{i}\nconfidence: high\nphase: [recon]\n---\n\nx\n");
+        s.req("POST", "/api/node?graph=team", &alice, Some(json!({"slug": format!("recon-{i}"), "raw": raw})));
+    }
+    let raw = "---\nid: hunt-1\nconfidence: seed\nphase: [hunt]\n---\n\nx\n";
+    s.req("POST", "/api/node?graph=team", &alice, Some(json!({"slug": "hunt-1", "raw": raw})));
+    let (_, r) = s.req("GET", "/api/manifest?graph=team&rules=1&top=2", &alice, None);
+    let slugs: Vec<&str> = r["nodes"].as_array().unwrap().iter().map(|n| n["slug"].as_str().unwrap()).collect();
+    assert_eq!(slugs, vec!["recon-0", "recon-1", "hunt-1"], "a busy phase can't crowd out another");
+}
+
+#[test]
 fn stale_edits_are_rejected_not_lost() {
     let (s, alice, bob, _) = team();
     node(&s, &bob, "oauth-takeover", "first");

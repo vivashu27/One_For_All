@@ -9,6 +9,7 @@ only by you. A bare graph name is always a personal graph, so nothing reaches a 
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -19,6 +20,7 @@ TOKENS = "~/.claude/one-for-all-tokens"
 CACHE = "~/.claude/one-for-all-cache"
 HOOK_TIMEOUT = 1.5     # a hook must never hold up a prompt for long
 CLI_TIMEOUT = 15
+CACHE_MAX = 7 * 86400  # rules older than this may come from someone who has since lost access
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
 
 
@@ -123,7 +125,7 @@ class SharedGraph:
             raise
 
     def standing(self):
-        return rules_and_pointers(self.name, self.timeout)[0]
+        return rules_and_pointers(self.name, self.timeout)
 
     def manifest(self, top=0, ntype=None, phase=None, disabled=False):
         r = self._call("GET", "manifest", {"top": top, "type": ntype, "phase": phase, "all": "1" if disabled else None})
@@ -162,30 +164,54 @@ def _cache_path(name):
 
 
 def rules_and_pointers(name, timeout=HOOK_TIMEOUT, top=30):
-    """Rules plus the top manifest for a hook. Falls back to the last copy fetched, with
-    each label saying how old it is; ([], None) when there is neither."""
-    p = _cache_path(name)
+    """A shared graph's rules plus its top pointers for each phase, for a hook. Only when the server can't
+    answer does this fall back to the last copy fetched, each label saying how old it is."""
+    p, age = _cache_path(name), None
     try:
         nodes = call(name, "GET", "manifest", {"rules": "1", "top": top}, timeout=timeout)["nodes"]
-        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
-        tmp = p + ".tmp"
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-            json.dump({"at": time.time(), "nodes": nodes}, fh)
-        os.replace(tmp, p)
-        age = None
-    except RemoteError:
-        try:
-            with open(p, encoding="utf-8") as fh:
-                d = json.load(fh)
-            nodes, age = d["nodes"], time.time() - d["at"]
-        except (OSError, ValueError, KeyError):
-            return [], None
+        _save_cache(p, nodes)
+    except RemoteError as e:
+        if not e.offline and (e.status or 0) < 500:
+            if e.status:   # the server answered no: revoked, removed, or the graph is gone
+                _forget(p)
+            return []
+        nodes, age = _load_cache(p)
     out = []
     for c in nodes:
         n = as_node(c, name)
         n["label"] = f"{name}:{n['slug']} by {n['author'] or '?'}" + (f", cached {_ago(age)}" if age is not None else "")
         out.append(n)
-    return out, age
+    return out
+
+
+def _save_cache(p, nodes):
+    """Best effort: rules just fetched are used whether or not they can be kept."""
+    try:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tmp-")   # owner-only; unique, as hooks run in parallel
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"at": time.time(), "nodes": nodes}, fh)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _load_cache(p):
+    """(nodes, age in seconds); no nodes when there is no copy or it is older than CACHE_MAX."""
+    try:
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+        age = time.time() - d["at"]
+        return (d["nodes"], age) if age < CACHE_MAX else ([], age)
+    except (OSError, ValueError, KeyError):
+        return [], None
+
+
+def _forget(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
 
 
 def _ago(sec):

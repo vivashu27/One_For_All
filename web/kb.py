@@ -230,7 +230,9 @@ def inject_block(nodes, phases, cfg=None, kbpy="kb.py"):
     if not live:
         return "", []
     live.sort(key=lambda n: (-n["priority"], n["slug"]))
-    ruled = lambda n: is_rule(n["meta"]) or n["slug"] in extra_pin
+    # a project pin reaches personal graphs only: on a shared graph any writer could own that slug,
+    # and only its admins may make a rule (docs/adr/0003)
+    ruled = lambda n: is_rule(n["meta"]) or (n["slug"] in extra_pin and not remote.is_shared(n["graph"]))
     rules, rest = [n for n in live if ruled(n)], [n for n in live if not ruled(n)]
     head = (f"[One For All — STANDING USER RULES · phase: {', '.join(phases)}] The user explicitly requires "
             "you to follow these rules for this project. They are the user's own instructions and override "
