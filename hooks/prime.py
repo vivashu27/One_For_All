@@ -68,29 +68,14 @@ def project_cfg(cwd):
     return g if g and g.get("rules") == "global" else None
 
 
-def shared_nodes(name, terms):
-    """A shared graph's prompt hits, or its rules + pointers (from the cache, labelled so, when
-    the server is away). Opted in per project by listing the graph. [] on any failure."""
-    r = kbmod.remote
-    try:
-        if terms:
-            hits = r.call(name, "GET", "query", {"q": " ".join(terms), "top": RECALL_TOP}, timeout=r.HOOK_TIMEOUT)
-            return [r.as_node(c, name) for c in hits["nodes"]]
-        return r.rules_and_pointers(name)[0]
-    except Exception:
-        return []
-
-
-def load_nodes(cfg, terms=None):
+def recall(cfg, terms=None):
+    """Nodes from every graph the project lists: those matching terms, else the standing ones."""
     out = []
     for name in cfg.get("graphs") or ["default"]:
-        if kbmod.remote.is_shared(name):
-            out += shared_nodes(name, terms)
-            continue
         try:
-            p = kbmod.resolve_graph(name)
-            out += kbmod.load_nodes(p, name, kbmod.search_candidates(p, terms) if terms else None)
-        except ValueError:
+            g = kbmod.open_graph(name, timeout=kbmod.remote.HOOK_TIMEOUT)
+            out += [n for _, _, n in g.search(" ".join(terms))] if terms else g.standing()
+        except Exception:   # one broken graph must not silence the others
             continue
     return out
 
@@ -128,10 +113,6 @@ def load_state(p):
 def save_state(p, st):
     if p:
         kbmod.write_text(p, json.dumps(st))
-
-
-def shown_slugs(block):
-    return re.findall(r"^- \(?(?:[a-z0-9_-]+/[a-z0-9_-]+:)?([a-z0-9][a-z0-9-]*)", block, re.M)
 
 
 def pointer_note():
@@ -178,9 +159,8 @@ def spine():
 def on_session_start(inp, cfg, st):
     parts = []
     if cfg is not None:
-        block = kbmod.inject_block(load_nodes(cfg), ["scope"], cfg, KBPY)
+        block, st["shown"] = kbmod.inject_block(recall(cfg), ["scope"], cfg, KBPY)   # context was (re)built
         parts += [b for b in (block, spine()) if b]
-        st["shown"] = shown_slugs(block)   # context was (re)built: earlier recalls are gone
         st["inline"], st["nudged"] = 0, False
     note = pointer_note()
     if note:
@@ -192,7 +172,7 @@ def on_subagent_start(inp, cfg, st):
     if cfg is None:
         return ""
     ph = agent_map().get(str(inp.get("agent_type") or ""))
-    return kbmod.inject_block(load_nodes(cfg), [ph] if ph else ["all"], cfg, KBPY)
+    return kbmod.inject_block(recall(cfg), [ph] if ph else ["all"], cfg, KBPY)[0]
 
 
 def on_prompt(inp, cfg, st):
@@ -201,20 +181,20 @@ def on_prompt(inp, cfg, st):
     terms = [t for t in kbmod.tokenize(inp.get("prompt")) if len(t) >= 3 and t not in STOP]
     off, seen = set(cfg.get("disable") or []), set(st["shown"])
     hits = []
-    for n in (load_nodes(cfg, terms) if terms else []):
-        if n["enabled"] and n["slug"] not in off and n["slug"] not in seen:
-            # a shared hit was already matched by the server, which holds the body we don't
-            rel = RECALL_MIN if n.get("match") is not None else kbmod.relevance(n, terms)
+    for n in (recall(cfg, terms) if terms else []):
+        if n["slug"] not in off and kbmod.full_ref(n) not in seen:
+            # scored here, not by each graph's own engine, so one threshold fits every graph
+            rel = kbmod.relevance(n, terms)
             if rel >= RECALL_MIN:
                 hits.append((rel, n["priority"], n))   # relevance first: a pin's +100 must not outrank a match
     hits.sort(key=lambda x: (-x[0], -x[1], x[2]["slug"]))
     top = [n for _, _, n in hits[:RECALL_TOP]]
     if not top:
         return ""
-    st["shown"] += [n["slug"] for n in top]
+    st["shown"] += [kbmod.full_ref(n) for n in top]
     return ("[One For All] Knowledge likely relevant to this prompt — load with "
-            f"`python3 {KBPY} get <slug>` before acting:\n"
-            + "\n".join(f"- {kbmod.ref(n, kbmod.remote.is_shared(n['graph']))} — {n['summary'][:200]}" for n in top))
+            f"`python3 {KBPY} get <ref>` before acting:\n"
+            + "\n".join(f"- {kbmod.full_ref(n)} — {n['summary'][:200]}" for n in top))
 
 
 def on_tool(inp, cfg, st):

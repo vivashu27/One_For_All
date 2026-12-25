@@ -99,8 +99,62 @@ def as_node(c, name):
                                   "pin", "rule", "phase", "enabled")}
     return {"slug": c["slug"], "meta": meta, "body": "", "raw": "", "summary": c.get("summary", ""),
             "priority": c.get("priority", 0), "enabled": c.get("enabled", True), "graph": name,
-            "author": c.get("author", ""), "version": c.get("version"),
-            "match": c.get("match"), "rank": c.get("rank")}
+            "author": c.get("author", ""), "version": c.get("version")}
+
+
+class SharedGraph:
+    """A graph on a graph server. Fills the interface kb.PersonalGraph describes."""
+    shared = True
+
+    def __init__(self, name, timeout=CLI_TIMEOUT):
+        split(name)
+        self.name, self.timeout = name, timeout
+
+    def _call(self, method, path, params=None, body=None):
+        return call(self.name, method, path, params, body, self.timeout)
+
+    def _node(self, method, slug, action=""):
+        """A node route's reply, or None when there is no such node."""
+        try:
+            return self._call(method, "node/" + urllib.parse.quote(slug, safe="") + action)
+        except RemoteError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def standing(self):
+        return rules_and_pointers(self.name, self.timeout)[0]
+
+    def manifest(self, top=0, ntype=None, phase=None, disabled=False):
+        r = self._call("GET", "manifest", {"top": top, "type": ntype, "phase": phase, "all": "1" if disabled else None})
+        return [as_node(c, self.name) for c in r["nodes"]], r["total"]
+
+    def search(self, text, top=0, ntype=None, phase=None):
+        r = self._call("GET", "query", {"q": text, "top": top or 50, "type": ntype, "phase": phase})
+        return [(c["rank"], c["match"], as_node(c, self.name)) for c in r["nodes"]]
+
+    def get(self, slug, peek=False):
+        n = self._node("GET", slug)
+        return n and {"raw": n["raw"], "enabled": n["meta"].get("enabled", True),
+                      "uses": None if peek else self.use(slug), "note": f" (v{n['version']} by {n['author']})"}
+
+    def use(self, slug, n=1):
+        if n != 1:
+            raise ValueError("shared graphs count one use per member per day; --n is refused")
+        r = self._node("POST", slug, "/use")
+        return r and r["uses"]
+
+    def add(self, slug, text, related=()):
+        self._call("POST", "node", body={"slug": slug, "raw": text + "\n"})
+        return (f"created {slug} (v1) — edit it with: kb.py --graph {self.name} get --peek {slug}, then put"
+                + ("\n  note: related: links on shared graphs are one-way; add the reverse with put" if related else ""))
+
+    def reinforce(self, slug, note=None):
+        if not (note or "").strip():
+            raise ValueError("shared graphs need --note naming the assessment that confirmed it")
+        r = self._call("POST", f"node/{urllib.parse.quote(slug, safe='')}/reinforce", body={"note": note})
+        return r["reinforced"], r["confidence"], \
+            "" if r["counted"] else " (you had already confirmed it; each member counts once)"
 
 
 def _cache_path(name):

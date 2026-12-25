@@ -48,21 +48,21 @@ try:
 
     # ---- seam 2: inject_block
     nodes = kb.load_nodes(kb.DEFAULT_KB)
-    blk = kb.inject_block(nodes, ["recon"])
+    blk, _ = kb.inject_block(nodes, ["recon"])
     ck("rules tier carries pinned rule text", "Delegate every task to subagents." in blk)
     ck("pointer tier lists in-phase non-rule nodes", "recon-trick" in blk and "hunt-trick" not in blk)
     ck("header frames rules as explicit user instruction", "user" in blk.lower() and "override" in blk.lower())
-    blk = kb.inject_block(nodes, ["recon"], {"disable": ["fanout"], "pin": ["recon-trick"]})
+    blk, _ = kb.inject_block(nodes, ["recon"], {"disable": ["fanout"], "pin": ["recon-trick"]})
     ck("project disable drops a node", "Delegate every task" not in blk)
     ck("project pin promotes a node to the rules tier",
        blk.index("recon-trick") < blk.index("Pointers") if "Pointers" in blk else "recon-trick" in blk)
     for i in range(40):
         node(f"rule-{i:02d}", {"type": "lesson", "phase": "[recon]", "rule": "x" * 300})
-    blk = kb.inject_block(kb.load_nodes(kb.DEFAULT_KB), ["recon"])
+    blk, _ = kb.inject_block(kb.load_nodes(kb.DEFAULT_KB), ["recon"])
     ck("cap holds and warns when rules are cut", len(blk) <= kb.INJECT_BUDGET and "cut" in blk.lower())
     ck("cut warning gives a runnable command", "python3 kb.py manifest --phase recon" in blk
-       and "--phase all" not in kb.inject_block(kb.load_nodes(kb.DEFAULT_KB), ["all"]))
-    ck("no nodes in phase -> empty block", kb.inject_block([], ["report"]) == "")
+       and "--phase all" not in kb.inject_block(kb.load_nodes(kb.DEFAULT_KB), ["all"])[0])
+    ck("no nodes in phase -> empty block", kb.inject_block([], ["report"]) == ("", []))
 finally:
     shutil.rmtree(HOME, ignore_errors=True)
 

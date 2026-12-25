@@ -119,10 +119,29 @@ try:
     ctx, _ = hook("UserPromptSubmit", prompt="look at ssrf against cloud metadata")
     ck("prompt recall reaches the shared graph", "srv/web:ssrf-cloud-metadata" in ctx)
 
+    # ---- prompt recall holds shared and personal graphs to the same match threshold
+    kb("--graph", "srv/web", "add", "weak-match", "--title", "Unrelated", "--summary", "Mentions a zebra once.")
+    ctx, _ = hook("UserPromptSubmit", prompt="paint the zebra banner")
+    ck("a weak shared match is not injected", ctx == "")
+    code, out = kb("--graph", "default,srv/web", "get", "--peek", "new-trick")
+    ck("a bare slug is looked up in every graph named", "Better." in out)
+
+    # ---- publish is all or nothing
+    kb("new", "big")
+    big = os.path.join(HOME, ".claude", "knowledge-graphs", "big", "nodes", "huge.md")
+    with open(big, "w") as fh:
+        fh.write("---\nid: huge\n---\n\n" + "x" * (9 << 20))
+    code, out = kb("publish", "big", "srv/big")
+    ck("a graph too large to publish is refused", code == 1)
+    ck("a failed publish leaves no empty shared graph behind", "srv/big" not in kb("graphs")[1])
+
     # ---- server gone: writes fail loudly, rules come from the labelled cache, fast
     proc.kill(); proc.wait()
     code, out = kb("--graph", "srv/web", "add", "offline-note", "--summary", "x")
     ck("offline write fails loudly, nothing queued", code == 1 and "unreachable" in out and "nothing was saved" in out)
+    code, out = kb("export", "srv/web", "webcopy2")
+    ck("a failed export leaves no empty graph behind", code == 1 and "unreachable" in out
+       and not os.path.exists(os.path.join(HOME, ".claude", "knowledge-graphs", "webcopy2")))
     ctx, took = hook("SessionStart", source="startup")
     ck("offline rules come from the cache, marked", "Always confirm scope first." in ctx and "cached" in ctx)
     ck("offline hook stays fast", took < 3)
