@@ -22,7 +22,7 @@ any assessment's working directory so it is shared by every chat session:
 ```
 ~/.claude/bug-bounty-knowledge/
 ├── INDEX.md          # the graph hub: every node, grouped by type + a link map
-├── JOURNAL.md        # chronological log of each knowledge-building session
+├── JOURNAL.md        # every change (recorded by kb.py and the web UI) + session notes
 └── nodes/            # one markdown file per knowledge node: nodes/<slug>.md
 ```
 
@@ -216,8 +216,9 @@ graph so knowledge compounds instead of duplicating.
 5. **Rebuild `INDEX.md`** — `add`, `reinforce` and `link` rebuild it themselves; after
    hand edits run `python3 "$KBPY" reindex`. Pass `--graph <name>` to every one of these
    for a non-default graph. Do not hand-edit INDEX.md; it is generated (section 6).
-6. **Append to `JOURNAL.md`** a dated entry: what was added, what was reinforced,
-   what was superseded (one or two lines each). This is the audit trail of how the
+6. **`JOURNAL.md`** — `kb.py` and the web UI record each change under `## <date> — Changes`. Add a
+   dated entry of your own for what they can't know: hand edits, and what was superseded and why
+   (one or two lines each). This is the audit trail of how the
    graph grew.
 7. **Report back** to the user: a compact list of nodes created / reinforced /
    superseded, with slugs.

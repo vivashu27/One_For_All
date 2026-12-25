@@ -31,7 +31,8 @@ Do this:
    `--rule` on lessons, workflows and pinned nodes (skill §2, §4).
 5. Link new/updated nodes with `python3 "$KBPY" link <a> <b>` (reciprocal) plus
    `[[wikilinks]]` in prose; these commands rebuild `INDEX.md` (run `reindex` after hand
-   edits). Pass `--graph <name>` to each if not default. Then append a dated entry to
-   `JOURNAL.md` yourself (no command writes it).
+   edits). Pass `--graph <name>` to each if not default. Every command
+   records its change in `JOURNAL.md`; add a dated entry of your own only for what they can't
+   know: what was superseded and why, and hand edits.
 6. Report back a compact summary: nodes **created**, **reinforced**, **superseded**
    (with slugs). If nothing durable came up, say so instead of padding the graph.

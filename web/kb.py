@@ -33,7 +33,10 @@ Usage:
 --kb defaults to ~/.claude/bug-bounty-knowledge.
 """
 import argparse
+import contextlib
 import datetime
+import errno
+import hashlib
 import itertools
 import json
 import math
@@ -42,6 +45,12 @@ import re
 import sqlite3
 import sys
 import tempfile
+
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None
+    import msvcrt
 
 import remote
 
@@ -170,6 +179,74 @@ def set_meta(path, updates):
     raw = update_frontmatter(raw, updates)
     write_text(path, raw)
     return raw
+
+
+@contextlib.contextmanager
+def graph_lock(kb):
+    """Hold a personal graph's write lock, across processes: the web server and every agent's kb.py
+    write the same files. Not re-entrant. The OS drops it if the holder dies."""
+    os.makedirs(kb, exist_ok=True)
+    with open(os.path.join(kb, ".lock"), "a") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+            return
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError as e:   # LK_LOCK gives up after 10 s; anything else is a real failure
+                if e.errno != errno.EDEADLK:
+                    raise
+        try:
+            yield
+        finally:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def journal(kb, name, entries):
+    """Record changes in JOURNAL.md under today's "Changes" heading, above older entries. Agents add
+    their own dated entries to the same file; those are never touched."""
+    p, now = os.path.join(kb, "JOURNAL.md"), datetime.datetime.now()
+    text = read_text(p) or f"# Knowledge Graph: {name} — Journal\n\nNewest entries on top.\n\n---\n"
+    head, lines = f"## {now:%Y-%m-%d} — Changes\n", "".join(f"- {now:%H:%M} {e}\n" for e in entries)
+    if head in text:
+        text = text.replace(head, head + lines, 1)
+    else:
+        m = re.search(r"^## ", text, re.M)
+        older = "\n" + text[m.start():] if m else ""
+        text = (text[:m.start()] if m else text).rstrip("\n") + "\n\n" + head + lines + older
+    write_text(p, text)
+
+
+class Stale(Exception):
+    """An edit was made on text that has since changed. raw is the current text."""
+    def __init__(self, slug, raw):
+        super().__init__(f"{slug} changed since you loaded it; merge your edit into the current text and save again")
+        self.raw = raw
+
+
+def version_of(raw):
+    """A mark for a node's text that bumps don't change, so an agent's use never makes an open editor
+    stale. shortcut: two people changing only confidence: at once don't conflict, the later one wins;
+    count that as an edit too if it ever matters."""
+    m = re.match(r"^(---\s*\n)(.*?\n)(---\s*\n?.*)$", raw, re.S)
+    if m:
+        keep = [x for x in m.group(2).split("\n")
+                if x.partition(":")[0].strip() not in ("uses", "reinforced", "confidence", "updated")]
+        raw = m.group(1) + "\n".join(keep) + m.group(3)
+    return "h" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def check_raw(slug, raw):
+    """A node's text as an editor or an import sends it. Raises ValueError."""
+    if not isinstance(raw, str) or not raw.strip().startswith("---"):
+        raise ValueError("content must start with a --- frontmatter block")
+    nid = parse_frontmatter(raw)[0].get("id")
+    if nid and nid != slug:
+        raise ValueError(f"frontmatter id '{nid}' must equal slug '{slug}'")
 
 
 # ---- scoring ----
@@ -576,16 +653,21 @@ def render_node(slug, title, ntype="technique", tags=(), summary="", phase=None,
     ])
 
 
+def _ladder(conf, reinforced):
+    """Confidence after this many confirmations: >=1 medium, >=2 high, never down."""
+    level = max(CONF[conf], 3 if reinforced >= 2 else 2 if reinforced else 0)
+    return next(k for k, v in CONF.items() if v == level)
+
+
 def reinforce_node(kb, slug):
     """This assessment independently confirmed the node: reinforced += 1, updated = today,
-    confidence climbs the ladder (>=1 medium, >=2 high, never down). Returns (reinforced, confidence)."""
+    confidence climbs the ladder. Returns (reinforced, confidence)."""
     p = node_path(kb, slug)
     m, _ = parse_frontmatter(read_text(p) or "")
     if not m:
         raise FileNotFoundError(p)
     n = m.get("reinforced", 0) + 1
-    conf = max(CONF[m.get("confidence", "low")], 3 if n >= 2 else 2)
-    conf = next(k for k, v in CONF.items() if v == conf)
+    conf = _ladder(m.get("confidence", "low"), n)
     set_meta(p, {"reinforced": str(n), "confidence": conf, "updated": datetime.date.today().isoformat()})
     return n, conf
 
@@ -682,8 +764,8 @@ class PersonalGraph:
     for shared graphs, so commands and hooks never ask which kind they hold."""
     shared = False
 
-    def __init__(self, name, path):
-        self.name, self.path = name, path
+    def __init__(self, name, path, via="kb.py"):
+        self.name, self.path, self.via = name, path, via   # via: who the JOURNAL says made a change
 
     def find(self, slug):
         """The node's file, or None."""
@@ -728,34 +810,107 @@ class PersonalGraph:
                 pass
         return {"raw": raw, "enabled": enabled(parse_frontmatter(raw)[0]), "uses": uses, "note": ""}
 
-    # -- change
+    # -- change: every write to the graph's nodes goes through here
+    @contextlib.contextmanager
+    def _change(self):
+        """One change: under the lock, write the nodes and append what was done to the list this
+        yields; the JOURNAL and INDEX then follow. A failed write records nothing."""
+        with graph_lock(self.path):
+            done = []
+            yield done
+            if done:
+                journal(self.path, self.name, [f"{d} ({self.via})" for d in done])
+            reindex(self.path, self.name)
+
     def use(self, slug, n=1):
-        """Count n uses; the new total, or None when there is no such node."""
+        """Count n uses; the new total, or None when there is no such node. A bump, so not journaled."""
         fp = self.find(slug)
-        return _bump_uses(fp, n) if fp else None
+        if not fp:
+            return None
+        with graph_lock(self.path):
+            return _bump_uses(fp, n)
 
     def add(self, slug, text, related=()):
         """Store a new node; returns what the author should do next."""
-        write_new(node_path(self.path, slug), text)
-        # edges are reciprocal; a target that doesn't exist yet stays one-way
-        missing = [r for r in related if not self.find(r)]
-        for r in related:
-            if r not in missing:
-                link_nodes(self.path, slug, r)
-        reindex(self.path, self.name)
+        with self._change() as done:
+            write_new(node_path(self.path, slug), text)
+            done.append(f"create {slug}")
+            # edges are reciprocal; a target that doesn't exist yet stays one-way
+            missing = [r for r in related if not self.find(r)]
+            for r in related:
+                if r not in missing:
+                    link_nodes(self.path, slug, r)
         return (f"created {slug} — fill its sections with your editor, then reinforce/link as needed"
                 + (f"\n  note: no node yet for related {', '.join(missing)} (one-way until it exists)" if missing else ""))
 
     def reinforce(self, slug, note=None):
         """(reinforced, confidence, remark)."""
-        n, conf = reinforce_node(self.path, slug)
-        reindex(self.path, self.name)
+        with self._change() as done:
+            n, conf = reinforce_node(self.path, slug)
+            done.append(f"reinforce {slug}" + (f": {_one_line(note)}" if note else ""))
         return n, conf, ""
 
     def link(self, a, b):
-        changed = link_nodes(self.path, a, b)
-        reindex(self.path, self.name)
+        """Whether an edge was added."""
+        with self._change() as done:
+            changed = link_nodes(self.path, a, b)
+            if changed:
+                done.append(f"link {a} {b}")
         return changed
+
+    def mark(self, slug, what, updates):
+        """Set frontmatter keys, journaled as `what` (pin, disable, ...). Raises FileNotFoundError."""
+        with self._change() as done:
+            set_meta(node_path(self.path, slug), updates)
+            done.append(f"{what} {slug}")
+
+    def edit(self, slug, raw, version=None):
+        """Replace a node's text. version is version_of() the text the edit was made on: if the node has
+        changed since, raises Stale, or FileNotFoundError when it is gone. Without one the edit always lands."""
+        check_raw(slug, raw)
+        p = node_path(self.path, slug)
+        with self._change() as done:
+            cur = read_text(p)
+            if version is not None and cur is None:
+                raise FileNotFoundError(p)
+            if version is not None and version != version_of(cur):
+                raise Stale(slug, cur)
+            updates = {"updated": datetime.date.today().isoformat()}
+            if cur is not None:   # counts are bumped, never edited, so the stored ones win
+                old, new = parse_frontmatter(cur)[0], parse_frontmatter(raw)[0]
+                updates.update({k: old.get(k, 0) for k in COUNT_KEYS if k in old or k in new})
+                if old.get("reinforced", 0) > new.get("reinforced", 0):   # confirmed while the editor was open
+                    updates["confidence"] = _ladder(new.get("confidence", "low"), old["reinforced"])
+            write_text(p, update_frontmatter(raw, updates))
+            done.append(f"{'create' if cur is None else 'edit'} {slug}")
+
+    def delete(self, slug):
+        """Raises FileNotFoundError."""
+        with self._change() as done:
+            os.remove(node_path(self.path, slug))
+            done.append(f"delete {slug}")
+
+    def import_nodes(self, items):
+        """Write [{slug, raw}], replacing nodes that exist; (written, skipped) slugs."""
+        written, skipped = [], []
+        with self._change() as done:
+            for item in items:
+                slug = str(item.get("slug") or "").strip().lower() if isinstance(item, dict) else "(not an object)"
+                try:
+                    p = node_path(self.path, slug)
+                    check_raw(slug, item.get("raw"))
+                except ValueError:
+                    skipped.append(slug or "(blank)")
+                    continue
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                write_text(p, item["raw"])
+                written.append(slug)
+            done.append(f"import {len(written)} written, {len(skipped)} skipped")
+        return written, skipped
+
+    def reindex(self):
+        with graph_lock(self.path):
+            return reindex(self.path, self.name)
 
 
 def _wanted(n, ntype, phase):
@@ -851,9 +1006,8 @@ def cmd_pin(a):
     for g in where:
         if g.shared:
             raise ValueError(f"{g.name} is a shared graph: only its admins set pin, with `kb.py put` or the web UI")
-        fp = g.find(slug)
-        if fp:
-            set_meta(fp, {"pin": "false" if a.off else "true"})
+        if g.find(slug):
+            g.mark(slug, "unpin" if a.off else "pin", {"pin": "false" if a.off else "true"})
             print(f"{g.name}:{slug}: {'unpinned' if a.off else 'pinned ★'}")
             return
     print(f"error: not found: {a.slug}", file=sys.stderr)
@@ -881,7 +1035,7 @@ def cmd_reindex(a):
         if not os.path.isdir(nodes_dir(p)):
             print(f"error: no such graph: {name}", file=sys.stderr)
             return 1
-        print(f"{name}: INDEX.md rebuilt ({reindex(p, name)} node(s))")
+        print(f"{name}: INDEX.md rebuilt ({PersonalGraph(name, p).reindex()} node(s))")
 
 
 def _csv(s):
@@ -974,11 +1128,11 @@ def cmd_export(a):
     ok, msg, p = create_graph(a.personal)
     if not ok:
         raise ValueError(msg)
-    for n in d["nodes"]:
-        write_text(node_path(p, n["slug"]), n["raw"])
+    written, skipped = PersonalGraph(a.personal, p).import_nodes(d["nodes"])
     if d.get("layout"):
         write_text(os.path.join(p, "layout.json"), json.dumps({"positions": d["layout"]}))
-    print(f"exported {a.shared} → {a.personal}: {len(d['nodes'])} node(s) in {p} ({reindex(p, a.personal)} indexed)")
+    print(f"exported {a.shared} → {a.personal}: {len(written)} node(s) in {p}"
+          + (f"; skipped {', '.join(skipped)}" if skipped else ""))
 
 
 @_write_cmd

@@ -512,17 +512,17 @@ async function saveNode() {
   const id = $("#node-detail").dataset.id;
   try {
     const body = { raw: $("#nd-raw").value }, v = $("#node-detail").dataset.version;
-    if (v) body.version = Number(v);   // shared graphs refuse an edit made on a stale version
+    if (v) body.version = /^\d+$/.test(v) ? Number(v) : v;   // an edit made on a stale version is refused
     await api("PUT", "/node/" + encodeURIComponent(id), body);
     status("Saved.", "ok");
     await refreshGraph();
     await openNode(id);
   } catch (e) {
     const cur = e.data && e.data.raw !== undefined ? e.data : null;
-    if (cur) {   // shared graph conflict: show their version, keep yours in the editor, retry against theirs
+    if (cur) {   // conflict: show the current text, keep yours in the editor, retry against theirs
       $("#node-detail").dataset.version = String(cur.version);
       $("#nd-rendered").hidden = false;
-      $("#nd-rendered").innerHTML = `<p>Current v${cur.version} by ${escapeHtml(cur.author)}. Your text is still in the editor: merge, then save again.</p><pre>${escapeHtml(cur.raw)}</pre>`;
+      $("#nd-rendered").innerHTML = `<p>${cur.author ? `Current v${cur.version} by ${escapeHtml(cur.author)}` : "This is the current text"}. Your text is still in the editor: merge, then save again.</p><pre>${escapeHtml(cur.raw)}</pre>`;
     }
     status("Save failed: " + e.message, "err");
   }
